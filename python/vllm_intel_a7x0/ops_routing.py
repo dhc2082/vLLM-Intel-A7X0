@@ -241,6 +241,30 @@ def install_runtime_dispatch_fallbacks() -> None:
     except Exception as exc:  # pragma: no cover
         logger.debug("Skipping runtime WNA16 linear hook: %s", exc)
 
+    try:
+        import vllm.utils.torch_utils as torch_utils_mod
+
+        if hasattr(torch_utils_mod, "supports_xpu_graph") and not getattr(
+            torch_utils_mod.supports_xpu_graph, "_is_a7x0_wrapped", False
+        ):
+            orig_supports_xpu_graph = torch_utils_mod.supports_xpu_graph
+
+            def _a7x0_supports_xpu_graph() -> bool:
+                from vllm.platforms import current_platform
+
+                if getattr(current_platform, "is_xe_hpg", lambda: False)():
+                    allow = os.environ.get(
+                        "VLLM_A7X0_ENABLE_XPU_GRAPH", "0"
+                    ).strip().lower() in ("1", "true", "yes", "on")
+                    if not allow:
+                        return False
+                return bool(orig_supports_xpu_graph())
+
+            _a7x0_supports_xpu_graph._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            torch_utils_mod.supports_xpu_graph = _a7x0_supports_xpu_graph
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime XPU Graph guard: %s", exc)
+
 
 def register_rmsnorm_oot_override() -> bool:
     """Register OOT RMSNorm override routing small-M decode FP16 ops to ESIMD."""

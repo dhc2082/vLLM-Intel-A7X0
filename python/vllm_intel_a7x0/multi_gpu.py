@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Multi-GPU parallelism, PCIe ReBAR / KMD health probing, and oneCCL tuning
+for Intel Arc A7X0 (A770 + A750).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+from typing import Any, Sequence
+
+from .device_detect import A7X0TopologyInfo, A7X0DeviceInfo
+
+# Intel Arc Alchemist (ACM-G10 / DG2) PCI Device IDs
+ARC_DG2_PCI_DEVICE_IDS: dict[str, str] = {
+    "0x56a0": "Arc A770",
+    "0x56a1": "Arc A750",
+    "0x56a5": "Arc A580",
+    "0x56a6": "Arc A380",
+    "0x5690": "Arc A770M",
+    "0x5691": "Arc A730M",
+}
+
+_REBAR_MIN_APERTURE_BYTES = 1024**3  # 1 GiB (non-ReBAR DG2 exposes 256 MiB BAR2)
+
+
+@dataclass(frozen=True)
+class PCIeDeviceHealth:
+    pci_bdf: str
+    device_id: str
+    sku_hint: str
+    kernel_driver: str
+    lmem_bar_bytes: int
+    rebar_enabled: bool
+    link_speed: str = "unknown"
+    link_width: str = "unknown"
+
+
+@dataclass(frozen=True)
+class PCIeReBARReport:
+    devices: list[PCIeDeviceHealth] = field(default_factory=list)
+    all_rebar_enabled: bool = True
+    drivers: tuple[str, ...] = ()
+    warnings: list[str] = field(default_factory=list)
+
+
+def _read_sysfs_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _parse_pci_lmem_bar_bytes(resource_text: str | None) -> int:
+    """Parse Linux PCI sysfs `resource` to find VRAM BAR aperture size."""
+    if not resource_text:
+        return 0
+    lines = resource_text.splitlines()
+    # On Intel Arc discrete GPUs BAR2 (index 2) is LMEM aperture; fall back to
+    # largest memory BAR if layout differs.
+    candidate_indices = [2, *range(min(6, len(lines)))]
+    seen: set[int] = set()
+    best_size = 0
+    for idx in candidate_indices:
+        if idx in seen or idx >= len(lines):
+            continue
+        seen.add(idx)
+        parts = lines[idx].split()
+        if len(parts) < 3:
+            continue
+        try:
+            start = int(parts[0], 16)
+            end = int(parts[1], 16)
+            flags = int(parts[2], 16)
+        except ValueError:
+            continue
+        # IORESOURCE_MEM = 0x00000200
+        if (flags & 0x200) and end > start:
+            size = end - start + 1
+            if idx == 2 and size >= 64 * 1024 * 1024:
+                return size
+            if size > best_size:
+                best_size = size
+    return best_size
+
+
+def _read_driver_name(dev_dir: Path) -> str:
+    driver_link = dev_dir / "driver"
+    try:
+        if driver_link.is_symlink():
+            return os.path.basename(os.readlink(driver_link))
+        if driver_link.exists():
+            return driver_link.resolve().name
+    except OSError:
+        pass
+    return "unknown"
+
+
+def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
+    """Inspect Linux PCI sysfs for Arc A7X0 KMD (`xe`/`i915`) and ReBAR status."""
+    pci_root = Path(sysfs_root) / "bus" / "pci" / "devices"
+    if not pci_root.is_dir():
+        return PCIeReBARReport()
+
+    found: list[PCIeDeviceHealth] = []
+    for entry in sorted(pci_root.iterdir(), key=lambda p: p.name):
+        vendor = (_read_sysfs_text(entry / "vendor") or "").lower()
+        dev_id = (_read_sysfs_text(entry / "device") or "").lower()
+        if vendor != "0x8086" or dev_id not in ARC_DG2_PCI_DEVICE_IDS:
+            continue
+
+        bar_bytes = _parse_pci_lmem_bar_bytes(_read_sysfs_text(entry / "resource"))
+        rebar_ok = bar_bytes == 0 or bar_bytes >= _REBAR_MIN_APERTURE_BYTES
+        driver = _read_driver_name(entry)
+        speed = _read_sysfs_text(entry / "current_link_speed") or "unknown"
+        width = _read_sysfs_text(entry / "current_link_width") or "unknown"
+        found.append(
+            PCIeDeviceHealth(
+                pci_bdf=entry.name,
+                device_id=dev_id,
+                sku_hint=ARC_DG2_PCI_DEVICE_IDS[dev_id],
+                kernel_driver=driver,
+                lmem_bar_bytes=bar_bytes,
+                rebar_enabled=rebar_ok,
+                link_speed=speed,
+                link_width=width,
+            )
+        )
+
+    warnings: list[str] = []
+    all_rebar_ok = all(d.rebar_enabled for d in found) if found else True
+    drivers = tuple(sorted({d.kernel_driver for d in found if d.kernel_driver != "unknown"}))
+
+    for d in found:
+        if not d.rebar_enabled:
+            mib = d.lmem_bar_bytes // (1024 * 1024)
+            warnings.append(
+                f"PCIe {d.pci_bdf} ({d.sku_hint}) Resizable BAR is disabled "
+                f"(VRAM BAR aperture = {mib} MiB). Enable 'Above 4G Decoding' and "
+                "'Re-Size BAR Support' in BIOS to prevent host-copy bottlenecks "
+                "and Level Zero allocation failures."
+            )
+        if d.link_width.isdigit() and int(d.link_width) <= 4:
+            warnings.append(
+                f"PCIe {d.pci_bdf} ({d.sku_hint}) is running at x{d.link_width} link width "
+                f"({d.link_speed}); multi-GPU AllReduce / PP transfers may be bandwidth-limited."
+            )
+
+    if "i915" in drivers:
+        warnings.append(
+            "Intel 'i915' kernel driver active for Arc GPU(s). On Linux kernel >= 6.8+, "
+            "switching to Intel 'xe' KMD (or ensuring latest i915 compute firmware) "
+            "improves USM/multi-GPU stability."
+        )
+    if len(drivers) > 1:
+        warnings.append(
+            f"Mixed kernel drivers detected across Arc GPUs ({', '.join(drivers)}); "
+            "bind all Arc GPUs to the same KMD."
+        )
+
+    return PCIeReBARReport(
+        devices=found,
+        all_rebar_enabled=all_rebar_ok,
+        drivers=drivers,
+        warnings=warnings,
+    )
+
+
+def compute_heterogeneous_pp_partition(
+    num_hidden_layers: int,
+    topology: A7X0TopologyInfo | Sequence[A7X0DeviceInfo],
+    first_stage_overhead: float = 2.0,
+    last_stage_overhead: float = 2.0,
+    kv_system_headroom_gib: float = 1.5,
+) -> str:
+    """Compute a VRAM-weighted `VLLM_PP_LAYER_PARTITION` comma string.
+
+    Ensures heterogeneous setups (such as Arc A770 16 GiB + Arc A750 8 GiB)
+    shift more transformer layers onto the 16 GiB card while discounting the
+    first stage's embedding table and last stage's norm + lm_head memory.
+
+    Returns comma-separated integer layer counts summing strictly to
+    `num_hidden_layers`, with at least 1 layer per PP rank.
+    """
+    devices: list[A7X0DeviceInfo] = (
+        list(topology.devices)
+        if isinstance(topology, A7X0TopologyInfo)
+        else list(topology)
+    )
+    pp_size = len(devices)
+    if pp_size < 2:
+        raise ValueError(f"Pipeline partition requires pp_size >= 2, got {pp_size}")
+    if num_hidden_layers < pp_size:
+        raise ValueError(
+            f"num_hidden_layers ({num_hidden_layers}) must be >= pp_size ({pp_size})"
+        )
+
+    vram_gib = [max(1.0, d.total_memory_bytes / (1024**3)) for d in devices]
+    # Homogeneous VRAM cards get exact even split.
+    if max(vram_gib) - min(vram_gib) <= 0.5:
+        base, rem = divmod(num_hidden_layers, pp_size)
+        counts = [base + (1 if i < rem else 0) for i in range(pp_size)]
+        return ",".join(str(c) for c in counts)
+
+    avail = [max(0.5, g - kv_system_headroom_gib) for g in vram_gib]
+    total_avail = sum(avail)
+    effective_units = (
+        float(num_hidden_layers) + float(first_stage_overhead) + float(last_stage_overhead)
+    )
+
+    desired: list[float] = []
+    for idx, av in enumerate(avail):
+        unit_share = effective_units * (av / total_avail)
+        overhead = 0.0
+        if idx == 0:
+            overhead += float(first_stage_overhead)
+        if idx == pp_size - 1:
+            overhead += float(last_stage_overhead)
+        desired.append(max(0.0, unit_share - overhead - 1.0))
+
+    # Every rank receives at least 1 layer; distribute the remaining via
+    # Largest Remainder (Hamilton) apportionment.
+    remaining = num_hidden_layers - pp_size
+    weight_sum = sum(desired)
+    counts = [1] * pp_size
+    if remaining > 0:
+        if weight_sum <= 0.0:
+            weights = avail
+            weight_sum = total_avail
+        else:
+            weights = desired
+        exact = [remaining * (w / weight_sum) for w in weights]
+        floors = [int(x) for x in exact]
+        for i, f in enumerate(floors):
+            counts[i] += f
+        leftover = remaining - sum(floors)
+        if leftover > 0:
+            order = sorted(
+                range(pp_size),
+                key=lambda i: (exact[i] - floors[i], avail[i]),
+                reverse=True,
+            )
+            for idx in order[:leftover]:
+                counts[idx] += 1
+
+    return ",".join(str(c) for c in counts)
+
+
+def configure_oneccl_for_a7x0(
+    world_size: int,
+    pci_health: PCIeReBARReport | None = None,
+    *,
+    apply_env: bool = False,
+) -> dict[str, str]:
+    """Compute (and optionally apply) safe oneCCL / Level Zero multi-GPU env defaults."""
+    if world_size <= 1:
+        return {}
+
+    rebar_ok = pci_health.all_rebar_enabled if pci_health is not None else True
+    assume_no_p2p = os.environ.get("VLLM_A7X0_ASSUME_NO_P2P", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+    env_defaults: dict[str, str] = {
+        "ZE_ENABLE_PCI_ID_ORDERING": "1",
+        "CCL_ATL_TRANSPORT": "ofi",
+        "CCL_ZE_ENABLE": "1",
+    }
+    # Consumer motherboards or non-ReBAR slots lack clean PCIe P2P / drmfd IPC;
+    # socket-based IPC avoids Level Zero hang on consumer Arc setups.
+    if assume_no_p2p or not rebar_ok:
+        env_defaults["CCL_ZE_IPC_EXCHANGE"] = "sockets"
+
+    if apply_env:
+        for k, v in env_defaults.items():
+            os.environ.setdefault(k, v)
+
+    return env_defaults
+
+
+def resolve_model_num_hidden_layers(model_config: Any) -> int | None:
+    """Best-effort extraction of `num_hidden_layers` from vLLM ModelConfig."""
+    if model_config is None:
+        return None
+    hf_cfg = getattr(model_config, "hf_config", None)
+    text_cfg = getattr(model_config, "hf_text_config", None)
+    for cfg in (text_cfg, hf_cfg, model_config):
+        if cfg is None:
+            continue
+        for attr in ("num_hidden_layers", "n_layer", "num_layers"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
+    return None

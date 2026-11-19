@@ -9,6 +9,11 @@ from typing import Any
 import torch
 
 from .device_detect import A7X0TopologyInfo, get_a7x0_topology_info
+from .multi_gpu import (
+    compute_heterogeneous_pp_partition,
+    configure_oneccl_for_a7x0,
+    probe_pcie_rebar_and_driver,
+)
 
 
 def build_recommended_serve_args(
@@ -60,8 +65,19 @@ def build_recommended_serve_args(
     return args
 
 
-def diagnose_a7x0_environment() -> dict[str, Any]:
+def diagnose_a7x0_environment(sysfs_root: str = "/sys") -> dict[str, Any]:
     topology = get_a7x0_topology_info()
+    pci_health = probe_pcie_rebar_and_driver(sysfs_root=sysfs_root)
+    n_devs = len(topology.devices)
+    oneccl_env = configure_oneccl_for_a7x0(n_devs, pci_health=pci_health, apply_env=False)
+
+    pp_partition_examples: dict[str, str] = {}
+    if n_devs >= 2:
+        for layers in (28, 32, 36, 64):
+            pp_partition_examples[f"{layers}_layers"] = compute_heterogeneous_pp_partition(
+                layers, topology
+            )
+
     native_loaded = hasattr(torch.ops, "_a7x0_C")
     if not native_loaded:
         try:
@@ -71,18 +87,43 @@ def diagnose_a7x0_environment() -> dict[str, Any]:
         except ImportError:
             native_loaded = False
 
+    all_warnings = list(topology.warnings) + list(pci_health.warnings)
+
     return {
         "xpu_available": hasattr(torch, "xpu") and bool(torch.xpu.is_available()),
-        "device_count": len(topology.devices),
+        "device_count": n_devs,
         "is_homogeneous": topology.is_homogeneous,
         "recommended_parallelism": topology.recommended_parallelism,
         "min_memory_gib": round(topology.min_memory_bytes / (1024**3), 2),
         "total_memory_gib": round(topology.total_memory_bytes / (1024**3), 2),
         "native_a7x0_c_loaded": native_loaded,
+        "xpu_graph_enabled": os.environ.get("VLLM_A7X0_ENABLE_XPU_GRAPH", "0") == "1",
+        "pcie_drivers": list(pci_health.drivers),
+        "all_rebar_enabled": pci_health.all_rebar_enabled,
+        "pcie_devices": [
+            {
+                "bdf": p.pci_bdf,
+                "device_id": p.device_id,
+                "sku_hint": p.sku_hint,
+                "driver": p.kernel_driver,
+                "lmem_bar_gib": round(p.lmem_bar_bytes / (1024**3), 2),
+                "rebar_enabled": p.rebar_enabled,
+                "link": f"{p.link_speed} x{p.link_width}",
+            }
+            for p in pci_health.devices
+        ],
+        "pp_partition_examples": pp_partition_examples,
+        "recommended_oneccl_env": oneccl_env,
         "env": {
             "VLLM_TRITON_USE_TD": os.environ.get("VLLM_TRITON_USE_TD", "<auto->0>"),
             "VLLM_XPU_USE_SAMPLER_KERNEL": os.environ.get(
                 "VLLM_XPU_USE_SAMPLER_KERNEL", "<auto->0>"
+            ),
+            "VLLM_A7X0_ENABLE_XPU_GRAPH": os.environ.get(
+                "VLLM_A7X0_ENABLE_XPU_GRAPH", "<auto->0>"
+            ),
+            "VLLM_PP_LAYER_PARTITION": os.environ.get(
+                "VLLM_PP_LAYER_PARTITION", "<auto-on-mixed-pp>"
             ),
             "ZE_AFFINITY_MASK": os.environ.get("ZE_AFFINITY_MASK", "<unset>"),
         },
@@ -97,7 +138,7 @@ def diagnose_a7x0_environment() -> dict[str, Any]:
             }
             for d in topology.devices
         ],
-        "warnings": list(topology.warnings),
+        "warnings": all_warnings,
         "recommended_command": " ".join(build_recommended_serve_args(topology)),
     }
 
@@ -111,6 +152,8 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         f"Min / Total VRAM    : {report['min_memory_gib']} GiB / {report['total_memory_gib']} GiB",
         f"Parallelism Hint    : {report['recommended_parallelism']}",
         f"Native _a7x0_C      : {report['native_a7x0_c_loaded']}",
+        f"XPU Graph Guard     : {'OPTED-IN (experimental)' if report.get('xpu_graph_enabled') else 'DISABLED (DG2 safe default)'}",
+        f"ReBAR All Enabled   : {report.get('all_rebar_enabled', True)} (drivers={report.get('pcie_drivers', [])})",
         "Devices:",
     ]
     if not report["devices"]:
@@ -121,6 +164,19 @@ def format_doctor_report(report: dict[str, Any]) -> str:
                 f"  - xpu:{d['id']} | {d['sku']} | {d['xe_cores']} Xe-cores "
                 f"({d['max_compute_units']} XVE) | {d['vram_gib']} GiB | {d['name']}"
             )
+    if report.get("pcie_devices"):
+        lines.append("PCIe / KMD Devices:")
+        for p in report["pcie_devices"]:
+            lines.append(
+                f"  - {p['bdf']} | {p['sku_hint']} ({p['device_id']}) | "
+                f"driver={p['driver']} | BAR2={p['lmem_bar_gib']} GiB | "
+                f"rebar={p['rebar_enabled']} | {p['link']}"
+            )
+    if report.get("pp_partition_examples"):
+        ex = ", ".join(
+            f"{k}={v}" for k, v in report["pp_partition_examples"].items()
+        )
+        lines.append(f"Auto PP Partition   : {ex}")
     if report["warnings"]:
         lines.append("Warnings:")
         for w in report["warnings"]:

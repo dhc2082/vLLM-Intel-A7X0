@@ -200,12 +200,25 @@ class ArcA7X0Platform(XPUPlatform):
         for warn in topology.warnings:
             logger.warning_once("%s", warn)
 
+        from .multi_gpu import (
+            compute_heterogeneous_pp_partition,
+            configure_oneccl_for_a7x0,
+            probe_pcie_rebar_and_driver,
+            resolve_model_num_hidden_layers,
+        )
+
         parallel_config = getattr(vllm_config, "parallel_config", None)
         if parallel_config is not None:
             world_size = getattr(parallel_config, "world_size", 1)
             tp_size = getattr(parallel_config, "tensor_parallel_size", 1)
-            if world_size > 1 and _env_flag("VLLM_A7X0_ASSUME_NO_P2P", default="0"):
-                os.environ.setdefault("CCL_ZE_IPC_EXCHANGE", "sockets")
+            pp_size = getattr(parallel_config, "pipeline_parallel_size", 1)
+            if world_size > 1:
+                pci_health = probe_pcie_rebar_and_driver()
+                for pci_warn in pci_health.warnings:
+                    logger.warning_once("%s", pci_warn)
+                configure_oneccl_for_a7x0(
+                    world_size, pci_health=pci_health, apply_env=True
+                )
             if tp_size > 1 and not topology.is_homogeneous:
                 logger.warning_once(
                     "Running Tensor Parallelism (TP=%d) across heterogeneous Arc A7X0 "
@@ -215,8 +228,58 @@ class ArcA7X0Platform(XPUPlatform):
                     tp_size,
                     topology.min_memory_bytes / (1024**3),
                 )
+            if (
+                pp_size > 1
+                and not topology.is_homogeneous
+                and "VLLM_PP_LAYER_PARTITION" not in os.environ
+                and len(topology.devices) >= pp_size
+            ):
+                num_layers = resolve_model_num_hidden_layers(model_config)
+                if num_layers is not None and num_layers >= pp_size:
+                    partition = compute_heterogeneous_pp_partition(
+                        num_layers,
+                        topology.devices[:pp_size],
+                    )
+                    os.environ["VLLM_PP_LAYER_PARTITION"] = partition
+                    logger.warning_once(
+                        "Heterogeneous Arc A7X0 Pipeline Parallelism (PP=%d) detected; "
+                        "auto-setting VLLM_PP_LAYER_PARTITION=%s for %d layers.",
+                        pp_size,
+                        partition,
+                        num_layers,
+                    )
+
+        # XPU Graph guard: DG2 has known corruption/crash issues under static XPU graphs;
+        # disable cudagraph_mode by default unless VLLM_A7X0_ENABLE_XPU_GRAPH=1.
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        if not cls.support_static_graph_mode() and compilation_config is not None:
+            try:
+                from vllm.config.compilation import CUDAGraphMode
+
+                none_mode = CUDAGraphMode.NONE
+            except Exception:
+                none_mode = 0
+            if getattr(compilation_config, "cudagraph_mode", none_mode) != none_mode:
+                logger.warning_once(
+                    "Arc A7X0 (DG2): disabling XPU Graph (cudagraph_mode=NONE) for stability. "
+                    "Set VLLM_A7X0_ENABLE_XPU_GRAPH=1 to opt in experimentally."
+                )
+            compilation_config.cudagraph_mode = none_mode
 
         super().check_and_update_config(vllm_config)
+
+        if not cls.support_static_graph_mode() and compilation_config is not None:
+            try:
+                from vllm.config.compilation import CUDAGraphMode
+
+                compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            except Exception:
+                compilation_config.cudagraph_mode = 0
+
+    @classmethod
+    def support_static_graph_mode(cls) -> bool:
+        """Disable XPU static graphs on DG2 unless explicitly opted in."""
+        return _env_flag("VLLM_A7X0_ENABLE_XPU_GRAPH", default="0")
 
     @classmethod
     def get_triton_attn_dg2_config(
