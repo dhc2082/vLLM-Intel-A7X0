@@ -1,0 +1,37 @@
+# Pinned upstream sources vendored under third_party/
+# Format: name | repo_url | ref_or_tag | commit_sha | target_dir
+
+[upstreams.vllm]
+repo = "https://github.com/vllm-project/vllm.git"
+ref = "v0.34.0"
+commit = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+target = "third_party/vllm"
+role = "Current upstream vLLM V1 engine, XPU platform, model executor, and Triton kernels"
+
+[upstreams.vllm_xpu_kernels]
+repo = "https://github.com/vllm-project/vllm-xpu-kernels.git"
+ref = "v0.1.17"
+commit = "6a1ec18b69b00eaf67a457e0bdd40e72632feaae"
+target = "third_party/vllm-xpu-kernels"
+role = "Official vLLM Intel XPU SYCL kernel package (replaces archived IPEX)"
+
+[upstreams.onednn]
+repo = "https://github.com/uxlfoundation/oneDNN.git"
+ref = "v3.14.2"
+commit = "4db284662a37cf46401655b5ee99391d9de52c00"
+target = "third_party/oneDNN"
+role = "Intel/UXL oneDNN library (FP16 and INT4 W4A16 GEMM support on DG2/A7X0)"
+
+[upstreams.sycl_tla]
+repo = "https://github.com/intel/sycl-tla.git"
+ref = "7b56b936b87f799f80dde60c2fd8d11c1128cebb"
+commit = "7b56b936b87f799f80dde60c2fd8d11c1128cebb"
+target = "third_party/sycl-tla"
+role = "Intel SYCL-TLA (CUTLASS for SYCL) pinned by vllm-xpu-kernels v0.1.17"
+
+[upstreams.llm_scaler]
+repo = "https://github.com/intel/llm-scaler.git"
+ref = "main"
+commit = "2f032c556f5df4348bd1012e07270889cb65d9ae"
+target = "third_party/llm-scaler"
+role = "Intel official multi-Arc vLLM distribution (custom-esimd-kernels-vllm & multi-Arc patches)"

@@ -1,0 +1,64 @@
+# Dockerfile for vLLM-Intel-A7X0 (Intel Arc A770 / A750 - ACM-G10 / DG2 / Xe-HPG)
+# Provided for user-side image building with Intel OMIX / oneAPI 2026.x + Intel GPU drivers.
+
+FROM ubuntu:24.04 AS a7x0-base
+
+ARG PYTHON_VERSION=3.12
+ARG INTEL_OMIX_VERSION=0.4.1
+ARG PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/xpu"
+ARG VLLM_EXTRA_INDEX_URL="https://wheels.vllm.ai/xpu/"
+ARG DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /workspace/vLLM-Intel-A7X0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git ccache gnupg lsb-release \
+    cmake ninja-build pkg-config numactl \
+    python3.12 python3.12-dev python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Intel GPU / OMIX (oneAPI DPC++ + Level Zero + oneCCL) repository
+RUN curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \
+        gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
+        > /etc/apt/sources.list.d/intel-gpu-noble.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends intel-omix-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+ENV ONEAPI_ROOT="/opt/intel/oneapi" \
+    CMPLR_ROOT="/opt/intel/oneapi/compiler/latest" \
+    PATH="/root/.local/bin:/opt/intel/oneapi/compiler/latest/bin:${PATH}" \
+    VIRTUAL_ENV="/opt/venv" \
+    VLLM_TARGET_DEVICE="xpu" \
+    VLLM_WORKER_MULTIPROC_METHOD="spawn" \
+    VLLM_XPU_AOT_DEVICES="acm-g10,acm-g11,dg2" \
+    VLLM_XPU_ENABLE_XE2="OFF" \
+    VLLM_XPU_ENABLE_XE3P="OFF" \
+    VLLM_A7X0_BUILD_NATIVE="1" \
+    VLLM_TRITON_USE_TD="0"
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
+    uv venv --python ${PYTHON_VERSION} --seed ${VIRTUAL_ENV}
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+
+COPY . /workspace/vLLM-Intel-A7X0
+
+RUN bash -lc 'set -euo pipefail && \
+    source /opt/intel/oneapi/setvars.sh --force && \
+    bash scripts/apply_patches.sh && \
+    export VLLM_CUTLASS_SRC_DIR=/workspace/vLLM-Intel-A7X0/third_party/sycl-tla && \
+    export FETCHCONTENT_SOURCE_DIR_ONEDNN=/workspace/vLLM-Intel-A7X0/third_party/oneDNN && \
+    uv pip install --index-strategy unsafe-best-match \
+        --extra-index-url ${PIP_EXTRA_INDEX_URL} \
+        --extra-index-url ${VLLM_EXTRA_INDEX_URL} \
+        -r third_party/vllm-xpu-kernels/requirements.txt && \
+    uv pip install --no-build-isolation --no-deps ./third_party/vllm-xpu-kernels && \
+    uv pip install --index-strategy unsafe-best-match \
+        --extra-index-url ${PIP_EXTRA_INDEX_URL} \
+        --extra-index-url ${VLLM_EXTRA_INDEX_URL} \
+        -r third_party/vllm/requirements/xpu.txt && \
+    uv pip install --no-build-isolation --no-deps ./third_party/vllm && \
+    uv pip install --no-build-isolation --no-deps .'
+
+ENTRYPOINT ["vllm", "serve"]

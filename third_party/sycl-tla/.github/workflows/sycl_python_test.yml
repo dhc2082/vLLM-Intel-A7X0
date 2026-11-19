@@ -1,0 +1,111 @@
+name: "SYCL Python Interface Test"
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  merge_group:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run-tests:
+    name: Run Python Interface tests on Intel PVC
+    runs-on: pvc
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@a5ac7e51b41094c92402da3b24376905380afc29 # v4.1.6
+        
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install Intel graphics drivers
+        uses: ./.github/actions/install-intel-graphics
+        with:
+          GPU: 'PVC'
+          IGC: 'ROLLING'
+
+      - name: Install DPC++
+        id: install_dpcpp
+        uses: ./.github/actions/install-dpcpp
+        with:
+          DPCPP_RELEASE: TORCH_SUPPORTED
+          DPCPP_PATH: ~/dpcpp
+
+      - name: Setup virtual environment
+        shell: bash
+        run: |
+          python3 -m pip install --upgrade pip virtualenv
+          python3 -m virtualenv ~/.venv
+          source ~/.venv/bin/activate          
+          . setvars.sh
+          # Persist environment variables to following steps
+          env >> $GITHUB_ENV
+          sycl-ls
+
+      - name: Install DPCTL
+        id: install_dpctl
+        uses: ./.github/actions/install-dpctl
+        with:
+          DPCTL_URL: https://github.com/IntelPython/dpctl.git
+          DPCTL_BRANCH: latest-release
+          DPCTL_PATH: ~/dpctl
+          VENV_PATH: ~/.venv
+
+      - name: Install Torch XPU
+        shell: bash
+        run: |
+          source ~/.venv/bin/activate
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/test/xpu
+          pip uninstall --yes intel-sycl-rt intel-cmplr-lib-ur umf
+
+      - name: Run Python Interface GEMM Tests
+        shell: bash
+        run: |
+          source ~/.venv/bin/activate
+          pip install -e .
+          export CUTLASS_USE_SYCL=1
+          export SYCL_UR_TRACE=2
+          export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+          python test/python/cutlass/gemm/gemm_bf16_pvc.py
+
+      - name: Run Python Generation Tests
+        shell: bash
+        run: |
+          source ~/.venv/bin/activate
+          export CUTLASS_USE_SYCL=1
+          export SYCL_UR_TRACE=2
+          export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+          python test/python/cutlass/gemm/gemm_generate_xe.py
+
+      - name: Cleanup DPC++
+        if: always()
+        shell: bash
+        run: |
+          # Clean up environment files
+          rm -f setvars.sh
+          echo "DPC++ cleanup completed"
+
+      - name: Cleanup DPCTL
+        if: always()
+        shell: bash
+        run: |
+          echo "Cleaning up DPCTL installation..."
+          DPCTL_PATH="${{ inputs.DPCTL_PATH || '~/dpctl' }}"
+          DPCTL_PATH=$(eval echo $DPCTL_PATH)  # Expand ~ to home directory
+          if [ -d "$DPCTL_PATH" ]; then
+            echo "Removing DPCTL directory: $DPCTL_PATH"
+            sudo rm -rf "$DPCTL_PATH"
+          fi
+          echo "DPCTL cleanup completed"

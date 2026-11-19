@@ -1,0 +1,44 @@
+# Whitelist-only .gitignore (per agents.md)
+# Deny everything by default, then explicitly whitelist project files and directories.
+*
+
+# Root project metadata & packaging files
+!.gitignore
+!.gitattributes
+!README.md
+!VERSION
+!UPSTREAM_VERSIONS.lock
+!pyproject.toml
+!setup.py
+
+# Whitelisted project directories
+!changlog/
+!changlog/**
+!python/
+!python/**
+!csrc/
+!csrc/**
+!patches/
+!patches/**
+!scripts/
+!scripts/**
+!docker/
+!docker/**
+!tests/
+!tests/**
+!third_party/
+!third_party/**
+
+# Always exclude transient build/venv/bytecode artifacts even inside whitelisted dirs
+**/__pycache__/
+**/*.py[cod]
+**/*.so
+**/*.whl
+**/*.o
+**/*.a
+**/*.egg-info/
+/build/
+/dist/
+/.venv/
+/.pytest_cache/
+/compile_commands.json
