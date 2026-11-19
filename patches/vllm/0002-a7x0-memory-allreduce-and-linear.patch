@@ -1,0 +1,64 @@
+--- a/vllm/platforms/xpu.py
++++ b/vllm/platforms/xpu.py
+@@ -91,8 +91,13 @@
+             f"device must be int, str, torch.device, or None, got {type(device)}"
+         )
+ 
+-    # Call the underlying C++ implementation
++    # Align Level Zero capacity with PyTorch UMD headroom (matches llm-scaler).
+     free, total = torch.ops._C_cache_ops.getMemoryInfo(device)
++    if hasattr(torch.xpu, "mem_get_info"):
++        native_free, native_total = torch.xpu.mem_get_info(device)
++        if native_total > 0:
++            free = min(free, native_free) if free > 0 else native_free
++            total = native_total
+ 
+     return free, total
+ 
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -201,6 +201,10 @@
+     group = _groups[group_name]()
+     if group is None:
+         raise ValueError(f"Group {group_name} is destroyed.")
++    from vllm.platforms import current_platform
++
++    if current_platform.is_xpu():
++        tensor = tensor.clone()
+     return group._all_reduce_out_place(tensor)
+ 
+ 
+--- a/vllm/model_executor/layers/utils.py
++++ b/vllm/model_executor/layers/utils.py
+@@ -865,6 +865,15 @@
+         return rocm_unquantized_gemm
+     elif current_platform.is_cpu():
+         return cpu_unquantized_gemm
++    elif current_platform.is_xpu():
++        if getattr(current_platform, "is_xe_hpg", lambda: False)():
++            try:
++                from vllm_intel_a7x0.linear_dispatch import a7x0_unquantized_gemm
++
++                return a7x0_unquantized_gemm
++            except ImportError:
++                pass
++        return default_unquantized_gemm
+     elif not current_platform.is_cuda():
+         return default_unquantized_gemm
+ 
+--- a/vllm/model_executor/kernels/linear/mixed_precision/xpu.py
++++ b/vllm/model_executor/kernels/linear/mixed_precision/xpu.py
+@@ -98,6 +98,13 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if getattr(current_platform, "is_xe_hpg", lambda: False)():
++            try:
++                from vllm_intel_a7x0.linear_dispatch import a7x0_wna16_apply
++
++                return a7x0_wna16_apply(self, layer, x, bias)
++            except ImportError:
++                pass
+         reshaped_x = x.reshape(-1, x.shape[-1])
+         w_q, w_s, w_zp = self._get_weight_params(layer)
+         out = torch.ops._xpu_C.int4_gemm_w4a16(

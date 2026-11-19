@@ -1,0 +1,190 @@
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+#include <functional>
+
+using namespace sycl::ext::intel::esimd;
+using fp16 = sycl::half;
+
+namespace vllm_a7x0 {
+
+// Compute-unit-aware VL and K_SPLIT selector for Arc A770 (512 XVE / 32 Xe)
+// and Arc A750 (448 XVE / 28 Xe, 7/8th die).
+inline void select_a7x0_fp16_vl_ks(
+    uint32_t N,
+    uint32_t K,
+    uint32_t max_compute_units,
+    int& vl,
+    int& ks) {
+  vl = 256;
+  ks = 1;
+  if (K < 256) {
+    vl = 64;
+  } else if (K >= 2048) {
+    vl = 512;
+  }
+
+  const uint32_t target_wgs = max_compute_units > 0 ? max_compute_units : 448;
+  if (N <= (target_wgs / 4) && K >= 2048) {
+    vl = 128;
+    ks = 8;
+  } else if (N <= target_wgs && K >= 2048) {
+    vl = 128;
+    ks = 4;
+  } else if (N <= (target_wgs * 2) && K >= 4096) {
+    vl = 128;
+    ks = 2;
+  }
+
+  int kpt = static_cast<int>(K) / ks;
+  while (vl > kpt || kpt % vl != 0) {
+    if (vl > 32) {
+      vl /= 2;
+    } else if (ks > 1) {
+      ks /= 2;
+      kpt = static_cast<int>(K) / ks;
+    } else {
+      break;
+    }
+  }
+}
+
+// Xe-HPG (128-GRF) ESIMD FP16 GEMV kernel with optional fused bias.
+// Uses standard block_load + SLM reduction (no Xe2-only 2D block I/O).
+template <int VL, int K_SPLIT, bool HAS_BIAS>
+struct GEMV_fp16_a7x0_kernel {
+  const fp16* input;   // [M, K]
+  const fp16* weight;  // [N, K] row-major
+  const fp16* bias;    // [N] if HAS_BIAS else nullptr
+  fp16* output;        // [M, N]
+  int M;
+  int N;
+  int K;
+
+  void operator()(sycl::nd_item<2> item) const SYCL_ESIMD_KERNEL {
+    if constexpr (K_SPLIT > 1) {
+      slm_init<K_SPLIT * sizeof(float)>();
+    }
+
+    int m = static_cast<int>(item.get_group(0));
+    int n = static_cast<int>(item.get_group(1));
+    int lid = static_cast<int>(item.get_local_id(1));
+    if (m >= M || n >= N) {
+      return;
+    }
+
+    int kp = K / K_SPLIT;
+    int ks = lid * kp;
+
+    simd<float, VL> acc = 0.0f;
+    const fp16* in_row = input + static_cast<size_t>(m) * K;
+    const fp16* w_row = weight + static_cast<size_t>(n) * K;
+
+    for (int k = ks; k < ks + kp; k += VL) {
+      simd<fp16, VL> iv = block_load<fp16, VL>(in_row + k);
+      simd<fp16, VL> wv = block_load<fp16, VL>(w_row + k);
+      acc += simd<float, VL>(iv) * simd<float, VL>(wv);
+    }
+
+    float my_sum = reduce<float>(acc, std::plus<>());
+    fp16* out_ptr = output + static_cast<size_t>(m) * N + n;
+
+    if constexpr (K_SPLIT == 1) {
+      if constexpr (HAS_BIAS) {
+        my_sum += static_cast<float>(bias[n]);
+      }
+      *out_ptr = fp16(my_sum);
+    } else {
+      slm_block_store<float, 1>(
+          static_cast<uint32_t>(lid) * sizeof(float), simd<float, 1>(my_sum));
+      barrier();
+      if (lid == 0) {
+        simd<float, K_SPLIT> parts = slm_block_load<float, K_SPLIT>(0);
+        float total = reduce<float>(parts, std::plus<>());
+        if constexpr (HAS_BIAS) {
+          total += static_cast<float>(bias[n]);
+        }
+        *out_ptr = fp16(total);
+      }
+    }
+  }
+};
+
+void launch_esimd_gemv_fp16_a7x0(
+    const void* input_data,
+    const void* weight_data,
+    const void* bias_data,
+    void* output_data,
+    int M,
+    int N,
+    int K,
+    uint32_t max_compute_units,
+    sycl::queue& q) {
+  auto* p_in = reinterpret_cast<const fp16*>(input_data);
+  auto* p_w = reinterpret_cast<const fp16*>(weight_data);
+  auto* p_b = reinterpret_cast<const fp16*>(bias_data);
+  auto* p_out = reinterpret_cast<fp16*>(output_data);
+
+  int vl = 128;
+  int ks = 1;
+  select_a7x0_fp16_vl_ks(
+      static_cast<uint32_t>(N),
+      static_cast<uint32_t>(K),
+      max_compute_units,
+      vl,
+      ks);
+
+  sycl::range<2> global(static_cast<size_t>(M), static_cast<size_t>(N) * ks);
+  sycl::range<2> local(1, static_cast<size_t>(ks));
+
+#define LAUNCH_A7X0_FP16(VL_VAL, KS_VAL, HAS_B)                                \
+  q.submit([&](sycl::handler& h) {                                             \
+    h.parallel_for(                                                            \
+        sycl::nd_range<2>(global, local),                                      \
+        GEMV_fp16_a7x0_kernel<VL_VAL, KS_VAL, HAS_B>{                          \
+            p_in, p_w, p_b, p_out, M, N, K});                                  \
+  });
+
+#define DISPATCH_A7X0_FP16_KS(VL_VAL, HAS_B)                                   \
+  if (ks == 8) {                                                               \
+    LAUNCH_A7X0_FP16(VL_VAL, 8, HAS_B)                                         \
+  } else if (ks == 4) {                                                        \
+    LAUNCH_A7X0_FP16(VL_VAL, 4, HAS_B)                                         \
+  } else if (ks == 2) {                                                        \
+    LAUNCH_A7X0_FP16(VL_VAL, 2, HAS_B)                                         \
+  } else {                                                                     \
+    LAUNCH_A7X0_FP16(VL_VAL, 1, HAS_B)                                         \
+  }
+
+  if (bias_data != nullptr) {
+    if (vl == 512) {
+      DISPATCH_A7X0_FP16_KS(512, true)
+    } else if (vl == 256) {
+      DISPATCH_A7X0_FP16_KS(256, true)
+    } else if (vl == 128) {
+      DISPATCH_A7X0_FP16_KS(128, true)
+    } else if (vl == 64) {
+      DISPATCH_A7X0_FP16_KS(64, true)
+    } else {
+      DISPATCH_A7X0_FP16_KS(32, true)
+    }
+  } else {
+    if (vl == 512) {
+      DISPATCH_A7X0_FP16_KS(512, false)
+    } else if (vl == 256) {
+      DISPATCH_A7X0_FP16_KS(256, false)
+    } else if (vl == 128) {
+      DISPATCH_A7X0_FP16_KS(128, false)
+    } else if (vl == 64) {
+      DISPATCH_A7X0_FP16_KS(64, false)
+    } else {
+      DISPATCH_A7X0_FP16_KS(32, false)
+    }
+  }
+
+#undef DISPATCH_A7X0_FP16_KS
+#undef LAUNCH_A7X0_FP16
+}
+
+}  // namespace vllm_a7x0

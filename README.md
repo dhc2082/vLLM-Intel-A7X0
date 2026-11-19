@@ -76,5 +76,36 @@ docker build -f docker/Dockerfile.a7x0 -t vllm-intel-a7x0:latest .
 ### 4.3 运行纯 Python 逻辑单元测试（无需 GPU / oneAPI）
 
 ```bash
-PYTHONPATH=python:third_party/vllm pytest tests/ -v
+python3 -B -m unittest discover -s tests -v
 ```
+
+---
+
+## 5. 环境诊断与推荐推理命令
+
+### 5.1 运行硬件拓扑诊断
+
+```bash
+python3 -m vllm_intel_a7x0.doctor
+# 或安装后直接执行：
+vllm-a7x0-doctor
+```
+
+### 5.2 典型部署示例
+
+- **单卡 Arc A770 16GB / A750 8GB**：
+  ```bash
+  vllm serve <MODEL> --dtype float16 --attention-backend TRITON_ATTN \
+    --max-model-len 4096 --gpu-memory-utilization 0.90
+  ```
+- **双卡同型号（2× Arc A770 16GB 或 2× Arc A750 8GB，Tensor Parallel）**：
+  ```bash
+  vllm serve <MODEL> --dtype float16 --attention-backend TRITON_ATTN \
+    --tensor-parallel-size 2 --max-model-len 8192
+  ```
+- **异构混卡（Arc A770 16GB + Arc A750 8GB，推荐 Pipeline Parallel 避免显存木桶效应）**：
+  ```bash
+  vllm serve <MODEL> --dtype float16 --attention-backend TRITON_ATTN \
+    --pipeline-parallel-size 2 --tensor-parallel-size 1 --max-model-len 4096
+  ```
+

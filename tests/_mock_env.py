@@ -235,8 +235,18 @@ def install_mock_torch_and_vllm(devices: list[FakeXPUProps] | None = None) -> di
 
     gdn_mod.QwenGatedDeltaNetAttention = QwenGatedDeltaNetAttention
 
+    torch_nn_mod = types.ModuleType("torch.nn")
+    torch_nn_func_mod = types.ModuleType("torch.nn.functional")
+    torch_nn_func_mod.linear = lambda x, w, b=None: None
+    torch_nn_func_mod.pad = lambda t, pad, value=0: t
+    torch_nn_mod.functional = torch_nn_func_mod
+    torch_mod.nn = torch_nn_mod
+    torch_mod.__path__ = []  # mark as package so `import torch.nn.functional` succeeds
+
     modules = {
         "torch": torch_mod,
+        "torch.nn": torch_nn_mod,
+        "torch.nn.functional": torch_nn_func_mod,
         "vllm_xpu_kernels": xk_pkg,
         "vllm_xpu_kernels._C": xk_pkg._C,
         "vllm_xpu_kernels._moe_C": xk_pkg._moe_C,

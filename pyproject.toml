@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-intel-a7x0"
-version = "0.100.2"
+version = "0.100.3"
 description = "Intel Arc A770 / A750 (Alchemist DG2 / Xe-HPG) Accelerator Plugin and Kernels for vLLM"
 readme = "README.md"
 license = "Apache-2.0"
@@ -21,6 +21,9 @@ dependencies = [
 test = [
     "pytest>=8.0",
 ]
+
+[project.scripts]
+vllm-a7x0-doctor = "vllm_intel_a7x0.doctor:main"
 
 [project.entry-points."vllm.platform_plugins"]
 intel_a7x0 = "vllm_intel_a7x0.plugins:a7x0_platform_plugin"

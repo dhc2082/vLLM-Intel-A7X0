@@ -35,13 +35,20 @@ class TestA7X0OpsRouting(unittest.TestCase):
             select_w4a16_kernel_backend(1, 4096, 4096, has_zero_points=False),
             "a7x0_esimd_w4a16",
         )
-        # Prefill batch M > 4 or asymmetric ZP uses oneDNN
+        # Both symmetric and asymmetric W4A16 decode (1 <= M <= 4, group_size=128) use ESIMD
+        self.assertEqual(
+            select_w4a16_kernel_backend(1, 4096, 4096, has_zero_points=True),
+            "a7x0_esimd_w4a16",
+        )
+        # Prefill batch M > 4 or non-128 group_size falls back to oneDNN
         self.assertEqual(
             select_w4a16_kernel_backend(32, 4096, 4096, has_zero_points=False),
             "onednn_w4a16",
         )
         self.assertEqual(
-            select_w4a16_kernel_backend(1, 4096, 4096, has_zero_points=True),
+            select_w4a16_kernel_backend(
+                1, 4096, 4096, group_size=64, has_zero_points=True
+            ),
             "onednn_w4a16",
         )
 

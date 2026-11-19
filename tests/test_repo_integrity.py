@@ -36,17 +36,19 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
 
-        # Verify patched vLLM Python files still parse cleanly in an isolated temp dir
+        # Verify ALL patched vLLM Python files still parse cleanly when applied sequentially
         patched_rel_files = [
             "vllm/v1/attention/backends/triton_attn.py",
             "vllm/model_executor/layers/fused_moe/utils.py",
             "vllm/model_executor/layers/fused_moe/experts/xpu_moe.py",
             "vllm/model_executor/layers/fused_moe/oracle/unquantized.py",
             "vllm/model_executor/layers/fused_moe/oracle/int_wna16.py",
+            "vllm/platforms/xpu.py",
+            "vllm/distributed/parallel_state.py",
+            "vllm/model_executor/layers/utils.py",
+            "vllm/model_executor/kernels/linear/mixed_precision/xpu.py",
         ]
-        patch_file = (
-            ROOT_DIR / "patches" / "vllm" / "0001-a7x0-triton-td-and-moe-guard.patch"
-        )
+        patch_files = sorted((ROOT_DIR / "patches" / "vllm").glob("*.patch"))
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
             for rel in patched_rel_files:
@@ -54,18 +56,20 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT_DIR / "third_party" / "vllm" / rel, dst)
 
-            apply_res = subprocess.run(
-                ["patch", "-d", str(tmp_root), "-p1", "--forward"],
-                input=patch_file.read_text(encoding="utf-8"),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(
-                apply_res.returncode,
-                0,
-                msg=apply_res.stdout + "\n" + apply_res.stderr,
-            )
+            for patch_file in patch_files:
+                apply_res = subprocess.run(
+                    ["patch", "-d", str(tmp_root), "-p1", "--forward"],
+                    input=patch_file.read_text(encoding="utf-8"),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    apply_res.returncode,
+                    0,
+                    msg=f"{patch_file.name}: {apply_res.stdout}\n{apply_res.stderr}",
+                )
+
             for rel in patched_rel_files:
                 p = tmp_root / rel
                 ast.parse(p.read_text(encoding="utf-8"), filename=rel)

@@ -48,7 +48,9 @@ if _build_native_enabled():
             name="vllm_intel_a7x0._a7x0_C",
             sources=[
                 "csrc/a7x0/esimd_gemv_w4a16.sycl",
+                "csrc/a7x0/esimd_gemv_fp16.sycl",
                 "csrc/a7x0/esimd_int4_ops.cpp",
+                "csrc/a7x0/esimd_fp16_ops.cpp",
                 "csrc/a7x0/torch_bindings.cpp",
             ],
             include_dirs=[str(ROOT_DIR / "csrc" / "a7x0")],

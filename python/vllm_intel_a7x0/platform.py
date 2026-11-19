@@ -36,15 +36,57 @@ def _env_flag(name: str, default: str = "0") -> bool:
     )
 
 
+def install_a7x0_memory_accounting() -> None:
+    """Ensure torch.accelerator.get_memory_info returns conservative free & native total VRAM.
+
+    On Arc A750 (8 GiB) and A770 (8/16 GiB), Level Zero getMemoryInfo totalSize
+    excludes UMD headroom relative to torch.xpu.get_device_properties(dev).total_memory.
+    Taking min(l0_free, native_free) and native_total aligns memory profiling.
+    """
+    orig_get_mem = getattr(torch.accelerator, "get_memory_info", None)
+    if getattr(orig_get_mem, "_is_a7x0_wrapped", False):
+        return
+
+    def a7x0_get_mem_info(
+        device: int | str | torch.device | None = None,
+    ) -> tuple[int, int]:
+        free, total = (
+            orig_get_mem(device)
+            if callable(orig_get_mem)
+            else torch.xpu.mem_get_info(device)
+        )
+        if hasattr(torch.xpu, "mem_get_info"):
+            dev_idx = (
+                torch.xpu.current_device()
+                if device is None
+                else (
+                    device.index
+                    if isinstance(device, torch.device) and device.index is not None
+                    else int(str(device).split(":")[-1])
+                    if isinstance(device, str) and ":" in device
+                    else (device if isinstance(device, int) else torch.xpu.current_device())
+                )
+            )
+            native_free, native_total = torch.xpu.mem_get_info(dev_idx)
+            if native_total > 0:
+                free = min(free, native_free) if free > 0 else native_free
+                total = native_total
+        return free, total
+
+    a7x0_get_mem_info._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+    torch.accelerator.get_memory_info = a7x0_get_mem_info
+
+
 class ArcA7X0Platform(XPUPlatform):
     """Accelerator platform for Intel Arc A770 (32 Xe-cores) & A750 (28 Xe-cores).
 
     Overrides upstream XPUPlatform assumptions built around PVC / Xe2 (Battlemage):
     - Disables hardware FP8 / MXFP4 / MXFP8 (not supported in Xe-HPG XMX).
+    - Disables fp64 Gumbel sampling (DG2 lacks hardware fp64 aspect).
     - Enforces float16 instead of bfloat16 across all A7X0 / DG2 cards.
     - Routes Attention / MLA away from Xe2/Xe3 SYCL-TLA kernels to Triton.
     - Disables Triton 2D block I/O tensor descriptors (SPV_INTEL_2d_block_io is Xe-HPC/Xe2+).
-    - Routes Qwen GatedDeltaNet to FLA Triton and adapts MoE/W4A16 dispatch.
+    - Routes Qwen GatedDeltaNet to FLA Triton and adapts MoE/W4A16/FP16 GEMV dispatch.
     """
 
     # Alchemist DG2 supports INT4/W4A16 via oneDNN & Triton, not hardware FP8/FP4
@@ -75,6 +117,10 @@ class ArcA7X0Platform(XPUPlatform):
         return False
 
     @classmethod
+    def supports_fp64(cls) -> bool:
+        return False
+
+    @classmethod
     def check_if_supports_dtype(cls, dtype: torch.dtype) -> None:
         if dtype == torch.bfloat16:
             device_name = cls.get_device_name(0)
@@ -90,7 +136,11 @@ class ArcA7X0Platform(XPUPlatform):
         """Return dynamic workgroup/XVE tiling hints for A770 (32 Xe) vs A750 (28 Xe)."""
         info = classify_a7x0_device(device_id)
         xe_cores = info.xe_cores if info.xe_cores > 0 else A750_XE_CORES
-        xves = info.max_compute_units if info.max_compute_units > 0 else xe_cores * XVES_PER_XE_CORE
+        xves = (
+            info.max_compute_units
+            if info.max_compute_units > 0
+            else xe_cores * XVES_PER_XE_CORE
+        )
         return {
             "xe_cores": xe_cores,
             "max_compute_units": xves,
@@ -101,6 +151,8 @@ class ArcA7X0Platform(XPUPlatform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        install_a7x0_memory_accounting()
+
         # Disable Xe-HPC/Xe2 HW 2D block I/O tensor descriptors unless user forced them
         if "VLLM_TRITON_USE_TD" not in os.environ:
             os.environ["VLLM_TRITON_USE_TD"] = "0"
@@ -109,18 +161,32 @@ class ArcA7X0Platform(XPUPlatform):
         if "VLLM_XPU_USE_SAMPLER_KERNEL" not in os.environ:
             os.environ["VLLM_XPU_USE_SAMPLER_KERNEL"] = "0"
 
-        # Auto-coerce HF config bfloat16 -> float16 unless user disables auto-coercion
+        # Keep [N, K] row-major weights for ESIMD FP16 GEMV by default
+        if "VLLM_XPU_FORCE_N_CONTIG_WEIGHT" not in os.environ:
+            os.environ["VLLM_XPU_FORCE_N_CONTIG_WEIGHT"] = "0"
+
         model_config = getattr(vllm_config, "model_config", None)
-        if model_config is not None and getattr(model_config, "dtype", None) == torch.bfloat16:
-            if _env_flag("VLLM_A7X0_AUTO_FP16", default="1"):
+        if model_config is not None:
+            # Auto-coerce HF config bfloat16 -> float16 unless user disables auto-coercion
+            if getattr(model_config, "dtype", None) == torch.bfloat16:
+                if _env_flag("VLLM_A7X0_AUTO_FP16", default="1"):
+                    logger.warning_once(
+                        "Intel Arc A7X0 (Xe-HPG / DG2) detected with dtype=bfloat16; "
+                        "automatically coercing model dtype to torch.float16. "
+                        "Set VLLM_A7X0_AUTO_FP16=0 to reject bfloat16 strictly."
+                    )
+                    model_config.dtype = torch.float16
+                else:
+                    cls.check_if_supports_dtype(torch.bfloat16)
+
+            # DG2 / Alchemist has no hardware fp64 aspect -> disable fp64 Gumbel noise
+            if getattr(model_config, "use_fp64_gumbel", False):
                 logger.warning_once(
-                    "Intel Arc A7X0 (Xe-HPG / DG2) detected with dtype=bfloat16; "
-                    "automatically coercing model dtype to torch.float16. "
-                    "Set VLLM_A7X0_AUTO_FP16=0 to reject bfloat16 strictly."
+                    "Intel Arc A7X0 (DG2) lacks hardware fp64 support; "
+                    "disabling model_config.use_fp64_gumbel to prevent "
+                    "Required aspect fp64 RuntimeError."
                 )
-                model_config.dtype = torch.float16
-            else:
-                cls.check_if_supports_dtype(torch.bfloat16)
+                model_config.use_fp64_gumbel = False
 
         # Force GatedDeltaNet to FLA Triton path instead of Xe2 SYCL-TLA
         additional_config = getattr(vllm_config, "additional_config", None)
@@ -192,8 +258,10 @@ class ArcA7X0Platform(XPUPlatform):
                 "kernels; overriding FLASH_ATTN -> TRITON_ATTN."
             )
 
-        logger.info_once("Arc A7X0: using TRITON_ATTN backend (VLLM_TRITON_USE_TD=%s).",
-                         os.environ.get("VLLM_TRITON_USE_TD", "0"))
+        logger.info_once(
+            "Arc A7X0: using TRITON_ATTN backend (VLLM_TRITON_USE_TD=%s).",
+            os.environ.get("VLLM_TRITON_USE_TD", "0"),
+        )
         return AttentionBackendEnum.TRITON_ATTN.get_path()
 
     @classmethod
