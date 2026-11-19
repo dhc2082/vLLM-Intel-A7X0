@@ -1,0 +1,112 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -34,7 +34,9 @@
+ set(PYTHON_SUPPORTED_VERSIONS "3.9" "3.10" "3.11" "3.12" "3.13" "3.14")
+ 
+ # Supported Intel GPU architectures.
+-set(SYCL_SUPPORTED_ARCHS "intel_gpu_pvc;intel_gpu_bmg_g21;intel_gpu_bmg_g31")
++set(SYCL_SUPPORTED_ARCHS
++    "intel_gpu_dg2_g10;intel_gpu_dg2_g11;intel_gpu_dg2_g12;intel_gpu_pvc;intel_gpu_bmg_g21;intel_gpu_bmg_g31"
++)
+ 
+ #
+ # Supported/expected torch versions for XPU.
+@@ -326,8 +328,17 @@
+   message(STATUS "Final SYCL link options: ${VLLM_GPU_LINK_FLAGS}")
+ endif()
+ 
++# Disable Xe2-dependent TLA extensions when both XE2 and XE3P are OFF (e.g. DG2/A7X0 build)
++if(NOT VLLM_XPU_ENABLE_XE2 AND NOT VLLM_XPU_ENABLE_XE3P)
++  set(BUILD_SYCL_TLA_KERNELS OFF CACHE BOOL "" FORCE)
++  set(FA2_KERNELS_ENABLED OFF CACHE BOOL "" FORCE)
++  set(GDN_KERNELS_ENABLED OFF CACHE BOOL "" FORCE)
++  set(MQA_LOGITS_KERNELS_ENABLED OFF CACHE BOOL "" FORCE)
++  set(MHC_KERNELS_ENABLED OFF CACHE BOOL "" FORCE)
++endif()
++
+ # sycl-tla setup. Fetch SYCL-TLA code base, and setup related FLAGs
+-if(VLLM_GPU_LANG STREQUAL "SYCL")
++if(VLLM_GPU_LANG STREQUAL "SYCL" AND BUILD_SYCL_TLA_KERNELS AND (VLLM_XPU_ENABLE_XE2 OR VLLM_XPU_ENABLE_XE3P))
+   message(STATUS "Setting up SYCL-TLA dependency...")
+   # add cutlass dependency
+   set(CUTLASS_ENABLE_HEADERS_ONLY
+--- a/csrc/utils.h
++++ b/csrc/utils.h
+@@ -67,6 +67,30 @@
+   return is_bmg_g21(device_index) || is_bmg_g31(device_index);
+ }
+ 
++static inline bool is_dg2_g10(at::DeviceIndex device_index = -1) {
++  return get_device_architecture(device_index) ==
++         syclex::architecture::intel_gpu_dg2_g10;
++}
++
++static inline bool is_dg2_g11(at::DeviceIndex device_index = -1) {
++  return get_device_architecture(device_index) ==
++         syclex::architecture::intel_gpu_dg2_g11;
++}
++
++static inline bool is_dg2_g12(at::DeviceIndex device_index = -1) {
++  return get_device_architecture(device_index) ==
++         syclex::architecture::intel_gpu_dg2_g12;
++}
++
++static inline bool is_dg2(at::DeviceIndex device_index = -1) {
++  return is_dg2_g10(device_index) || is_dg2_g11(device_index) ||
++         is_dg2_g12(device_index);
++}
++
++static inline bool is_xe_hpg_arch(at::DeviceIndex device_index = -1) {
++  return is_dg2(device_index);
++}
++
+ static inline bool is_pvc(at::DeviceIndex device_index = -1) {
+   return get_device_architecture(device_index) ==
+          syclex::architecture::intel_gpu_pvc;
+--- a/csrc/xpu/ops.h
++++ b/csrc/xpu/ops.h
+@@ -373,6 +373,10 @@
+ 
+ bool is_bmg(int64_t device_index);
+ 
++bool is_dg2(int64_t device_index);
++
++bool is_xe_hpg_arch(int64_t device_index);
++
+ bool is_pvc(int64_t device_index);
+ 
+ bool is_xe2_arch(int64_t device_index);
+--- a/csrc/xpu/utils.cpp
++++ b/csrc/xpu/utils.cpp
+@@ -15,6 +15,16 @@
+ bool is_bmg(int64_t device_index = -1) {
+   at::DeviceIndex dev_idx = device_index;
+   return vllm::xpu::is_bmg(dev_idx);
++}
++
++bool is_dg2(int64_t device_index = -1) {
++  at::DeviceIndex dev_idx = device_index;
++  return vllm::xpu::is_dg2(dev_idx);
++}
++
++bool is_xe_hpg_arch(int64_t device_index = -1) {
++  at::DeviceIndex dev_idx = device_index;
++  return vllm::xpu::is_xe_hpg_arch(dev_idx);
+ }
+ 
+ bool is_pvc(int64_t device_index = -1) {
+--- a/csrc/xpu/torch_bindings.cpp
++++ b/csrc/xpu/torch_bindings.cpp
+@@ -299,6 +299,12 @@
+   xpu_ops.def("is_bmg(int device_index) -> bool");
+   xpu_ops.impl("is_bmg", &is_bmg);
+ 
++  xpu_ops.def("is_dg2(int device_index=-1) -> bool");
++  xpu_ops.impl("is_dg2", &is_dg2);
++
++  xpu_ops.def("is_xe_hpg_arch(int device_index=-1) -> bool");
++  xpu_ops.impl("is_xe_hpg_arch", &is_xe_hpg_arch);
++
+   xpu_ops.def("is_pvc(int device_index) -> bool");
+   xpu_ops.impl("is_pvc", &is_pvc);
+ 

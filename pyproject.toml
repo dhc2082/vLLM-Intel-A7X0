@@ -1,0 +1,39 @@
+[build-system]
+requires = [
+    "setuptools>=77.0.3",
+    "wheel",
+    "packaging>=24.2",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-intel-a7x0"
+version = "0.100.2"
+description = "Intel Arc A770 / A750 (Alchemist DG2 / Xe-HPG) Accelerator Plugin and Kernels for vLLM"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "packaging>=24.2",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+]
+
+[project.entry-points."vllm.platform_plugins"]
+intel_a7x0 = "vllm_intel_a7x0.plugins:a7x0_platform_plugin"
+
+[project.entry-points."vllm.general_plugins"]
+intel_a7x0_ops = "vllm_intel_a7x0.plugins:register_a7x0_ops"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["vllm_intel_a7x0*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

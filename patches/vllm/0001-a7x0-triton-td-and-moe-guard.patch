@@ -1,0 +1,81 @@
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -574,7 +574,9 @@
+         #   - ``0``: force TD off regardless of platform (useful for A/B).
+         td_override = envs.VLLM_TRITON_USE_TD
+         if td_override is None:
+-            self.use_td = current_platform.is_xpu()
++            self.use_td = current_platform.is_xpu() and getattr(
++                current_platform, "supports_triton_2d_block_io", lambda: True
++            )()
+         else:
+             self.use_td = td_override
+         self._set_kv_ptr_range = current_platform.is_rocm()
+--- a/vllm/model_executor/layers/fused_moe/utils.py
++++ b/vllm/model_executor/layers/fused_moe/utils.py
+@@ -859,7 +859,7 @@
+     rather than the sm100 *family* check used for the scatter store path.
+     """
+     if current_platform.is_xpu():
+-        return True
++        return getattr(current_platform, "supports_triton_2d_block_io", lambda: True)()
+     if current_platform.is_cuda():
+         return current_platform.has_device_capability(100)
+     return False
+@@ -876,7 +876,9 @@
+     """
+     override = envs.VLLM_TRITON_USE_TD
+     if override is None:
+-        return current_platform.is_xpu()
++        return current_platform.is_xpu() and getattr(
++            current_platform, "supports_triton_2d_block_io", lambda: True
++        )()
+     return override
+ 
+ 
+--- a/vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
+@@ -60,7 +60,9 @@
+ 
+     @staticmethod
+     def _supports_current_device() -> bool:
+-        return current_platform.is_xpu()
++        return current_platform.is_xpu() and getattr(
++            current_platform, "supports_sycl_tla", lambda: True
++        )()
+ 
+     @staticmethod
+     def _supports_no_act_and_mul() -> bool:
+--- a/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
+@@ -97,10 +97,13 @@
+         # XPUExperts does not support batch invariance; TRITON is kept as a
+         # fallback so VLLM_BATCH_INVARIANT=1 still resolves to a valid
+         # (batch-invariant) backend on XPU.
+-        _AVAILABLE_BACKENDS = [
+-            UnquantizedMoeBackend.XPU,
+-            UnquantizedMoeBackend.TRITON,
+-        ]
++        if getattr(current_platform, "supports_sycl_tla", lambda: True)():
++            _AVAILABLE_BACKENDS = [
++                UnquantizedMoeBackend.XPU,
++                UnquantizedMoeBackend.TRITON,
++            ]
++        else:
++            _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.TRITON]
+     elif current_platform.is_cpu():
+         _AVAILABLE_BACKENDS = [UnquantizedMoeBackend.CPU]
+     return _AVAILABLE_BACKENDS
+--- a/vllm/model_executor/layers/fused_moe/oracle/int_wna16.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/int_wna16.py
+@@ -132,7 +132,9 @@
+     if current_platform.is_cpu():
+         return [WNA16MoEBackend.ZEN_CPU, WNA16MoEBackend.CPU]
+     if current_platform.is_xpu():
+-        return [WNA16MoEBackend.XPU]
++        if getattr(current_platform, "supports_sycl_tla", lambda: True)():
++            return [WNA16MoEBackend.XPU]
++        return [WNA16MoEBackend.TRITON, WNA16MoEBackend.EMULATION]
+ 
+     backends = [
+         # Native HIP kernel, gated on gfx1100 by _supports_current_device().

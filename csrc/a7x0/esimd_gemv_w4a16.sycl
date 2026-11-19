@@ -1,0 +1,208 @@
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+#include <functional>
+
+using namespace sycl::ext::intel::esimd;
+using fp16 = sycl::half;
+
+namespace vllm_a7x0 {
+
+static constexpr int A7X0_INT4_GROUP_SIZE = 128;
+
+// Unpack VL/2 uint8 bytes into even/odd float vectors of length VL/2.
+// When HAS_ZP is false, uses symmetric implicit zero_point = 8.
+template <int VL>
+SYCL_ESIMD_FUNCTION inline void int4_dequant_a7x0(
+    simd<uint8_t, VL / 2> raw,
+    float zero_point,
+    simd<float, VL / 2>& wf_even,
+    simd<float, VL / 2>& wf_odd) {
+  simd<uint16_t, VL / 2> u16 = convert<uint16_t>(raw);
+  simd<uint16_t, VL / 2> lo = u16 & 0x000F;
+  simd<uint16_t, VL / 2> hi = (u16 >> 4) & 0x000F;
+  wf_even = convert<float>(lo) - zero_point;
+  wf_odd = convert<float>(hi) - zero_point;
+}
+
+// Compute-unit-aware K_SPLIT selector for Arc A770 (512 XVE / 32 Xe) and
+// Arc A750 (448 XVE / 28 Xe, 7/8th die).
+inline void select_a7x0_vl_ks(
+    uint32_t N,
+    uint32_t K,
+    uint32_t max_compute_units,
+    int& vl,
+    int& ks) {
+  vl = A7X0_INT4_GROUP_SIZE;
+  ks = 1;
+
+  // On A750 (448 XVE) and A770 (512 XVE), keep total workgroups near or above
+  // compute-unit occupancy when N is smaller than max_compute_units.
+  const uint32_t target_wgs = max_compute_units > 0 ? max_compute_units : 448;
+  if (N <= (target_wgs / 4) && K >= 2048) {
+    ks = 8;
+  } else if (N <= target_wgs && K >= 2048) {
+    ks = 4;
+  } else if (N <= (target_wgs * 2) && K >= 4096) {
+    ks = 2;
+  }
+
+  int kp = static_cast<int>(K) / ks;
+  while (kp % A7X0_INT4_GROUP_SIZE != 0 && ks > 1) {
+    ks /= 2;
+    kp = static_cast<int>(K) / ks;
+  }
+}
+
+// Xe-HPG (128-GRF) ESIMD W4A16 GEMV kernel using standard block_load/SLM
+// (no Xe2-only 2D block I/O instructions). Supports M = 1..4 decode rows.
+template <int VL, int K_SPLIT, bool HAS_ZP>
+struct GEMV_w4a16_a7x0_kernel {
+  const fp16* input;         // [M, K]
+  const uint8_t* weight;     // [N, K/2]
+  const fp16* scale;         // [N, K/GROUP_SIZE]
+  const uint8_t* zero_pts;   // [N, K/(GROUP_SIZE*2)] if HAS_ZP else nullptr
+  fp16* output;              // [M, N]
+  int M;
+  int N;
+  int K;
+  int n_groups;
+
+  void operator()(sycl::nd_item<2> item) const SYCL_ESIMD_KERNEL {
+    if constexpr (K_SPLIT > 1) {
+      slm_init<K_SPLIT * sizeof(float)>();
+    }
+
+    int m = static_cast<int>(item.get_group(0));
+    int n = static_cast<int>(item.get_group(1));
+    int lid = static_cast<int>(item.get_local_id(1));
+    if (m >= M || n >= N) {
+      return;
+    }
+
+    int kp = K / K_SPLIT;
+    int ks = lid * kp;
+
+    simd<float, VL / 2> acc_even = 0.0f;
+    simd<float, VL / 2> acc_odd = 0.0f;
+
+    const fp16* in_row = input + static_cast<size_t>(m) * K;
+    const uint8_t* w_row = weight + static_cast<size_t>(n) * (K / 2);
+    const fp16* s_row = scale + static_cast<size_t>(n) * n_groups;
+    const uint8_t* z_row =
+        HAS_ZP ? (zero_pts + static_cast<size_t>(n) * ((n_groups + 1) / 2))
+               : nullptr;
+
+    int group_idx = ks / A7X0_INT4_GROUP_SIZE;
+
+    for (int k = ks; k < ks + kp; k += VL) {
+      simd<fp16, VL> iv = block_load<fp16, VL>(in_row + k);
+      simd<fp16, VL / 2> iv_even_h = iv.template select<VL / 2, 2>(0).read();
+      simd<fp16, VL / 2> iv_odd_h = iv.template select<VL / 2, 2>(1).read();
+      simd<float, VL / 2> in_even = iv_even_h;
+      simd<float, VL / 2> in_odd = iv_odd_h;
+
+      simd<uint8_t, VL / 2> raw = block_load<uint8_t, VL / 2>(w_row + k / 2);
+
+      float zp_val = 8.0f;
+      if constexpr (HAS_ZP) {
+        uint8_t packed_zp = z_row[group_idx >> 1];
+        uint8_t nibble = (group_idx & 1) ? ((packed_zp >> 4) & 0xF)
+                                         : (packed_zp & 0xF);
+        zp_val = static_cast<float>(nibble);
+      }
+
+      simd<float, VL / 2> wf_even, wf_odd;
+      int4_dequant_a7x0<VL>(raw, zp_val, wf_even, wf_odd);
+
+      float gs = static_cast<float>(s_row[group_idx]);
+      group_idx += VL / A7X0_INT4_GROUP_SIZE;
+
+      wf_even *= gs;
+      wf_odd *= gs;
+      acc_even += in_even * wf_even;
+      acc_odd += in_odd * wf_odd;
+    }
+
+    float my_sum = reduce<float>(acc_even, std::plus<>()) +
+                   reduce<float>(acc_odd, std::plus<>());
+
+    fp16* out_ptr = output + static_cast<size_t>(m) * N + n;
+    if constexpr (K_SPLIT == 1) {
+      *out_ptr = fp16(my_sum);
+    } else {
+      slm_block_store<float, 1>(
+          static_cast<uint32_t>(lid) * sizeof(float), simd<float, 1>(my_sum));
+      barrier();
+      if (lid == 0) {
+        simd<float, K_SPLIT> parts = slm_block_load<float, K_SPLIT>(0);
+        *out_ptr = fp16(reduce<float>(parts, std::plus<>()));
+      }
+    }
+  }
+};
+
+void launch_esimd_gemv_w4a16_a7x0(
+    const void* input_data,
+    const void* weight_data,
+    const void* scale_data,
+    const void* zp_data,
+    void* output_data,
+    int M,
+    int N,
+    int K,
+    uint32_t max_compute_units,
+    sycl::queue& q) {
+  auto* p_in = reinterpret_cast<const fp16*>(input_data);
+  auto* p_w = reinterpret_cast<const uint8_t*>(weight_data);
+  auto* p_sc = reinterpret_cast<const fp16*>(scale_data);
+  auto* p_zp = reinterpret_cast<const uint8_t*>(zp_data);
+  auto* p_out = reinterpret_cast<fp16*>(output_data);
+
+  const int n_groups = K / A7X0_INT4_GROUP_SIZE;
+  int vl = A7X0_INT4_GROUP_SIZE;
+  int ks = 1;
+  select_a7x0_vl_ks(
+      static_cast<uint32_t>(N),
+      static_cast<uint32_t>(K),
+      max_compute_units,
+      vl,
+      ks);
+
+  sycl::range<2> global(static_cast<size_t>(M), static_cast<size_t>(N) * ks);
+  sycl::range<2> local(1, static_cast<size_t>(ks));
+
+#define LAUNCH_A7X0_W4A16(S, HAS_ZP_FLAG)                                      \
+  q.submit([&](sycl::handler& h) {                                             \
+    h.parallel_for(                                                            \
+        sycl::nd_range<2>(global, local),                                      \
+        GEMV_w4a16_a7x0_kernel<128, S, HAS_ZP_FLAG>{                           \
+            p_in, p_w, p_sc, p_zp, p_out, M, N, K, n_groups});                 \
+  });
+
+  if (zp_data != nullptr) {
+    if (ks == 8) {
+      LAUNCH_A7X0_W4A16(8, true)
+    } else if (ks == 4) {
+      LAUNCH_A7X0_W4A16(4, true)
+    } else if (ks == 2) {
+      LAUNCH_A7X0_W4A16(2, true)
+    } else {
+      LAUNCH_A7X0_W4A16(1, true)
+    }
+  } else {
+    if (ks == 8) {
+      LAUNCH_A7X0_W4A16(8, false)
+    } else if (ks == 4) {
+      LAUNCH_A7X0_W4A16(4, false)
+    } else if (ks == 2) {
+      LAUNCH_A7X0_W4A16(2, false)
+    } else {
+      LAUNCH_A7X0_W4A16(1, false)
+    }
+  }
+#undef LAUNCH_A7X0_W4A16
+}
+
+}  // namespace vllm_a7x0

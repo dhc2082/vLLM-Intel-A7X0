@@ -1,0 +1,219 @@
+"""vLLM Platform implementation tailored for Intel Arc A770 / A750 (DG2 / Xe-HPG)."""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.platforms.xpu import XPUPlatform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+from .device_detect import (
+    A750_XE_CORES,
+    A770_XE_CORES,
+    XVES_PER_XE_CORE,
+    classify_a7x0_device,
+    get_a7x0_topology_info,
+    is_arc_a7x0_name,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+logger = init_logger(__name__)
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+class ArcA7X0Platform(XPUPlatform):
+    """Accelerator platform for Intel Arc A770 (32 Xe-cores) & A750 (28 Xe-cores).
+
+    Overrides upstream XPUPlatform assumptions built around PVC / Xe2 (Battlemage):
+    - Disables hardware FP8 / MXFP4 / MXFP8 (not supported in Xe-HPG XMX).
+    - Enforces float16 instead of bfloat16 across all A7X0 / DG2 cards.
+    - Routes Attention / MLA away from Xe2/Xe3 SYCL-TLA kernels to Triton.
+    - Disables Triton 2D block I/O tensor descriptors (SPV_INTEL_2d_block_io is Xe-HPC/Xe2+).
+    - Routes Qwen GatedDeltaNet to FLA Triton and adapts MoE/W4A16 dispatch.
+    """
+
+    # Alchemist DG2 supports INT4/W4A16 via oneDNN & Triton, not hardware FP8/FP4
+    supported_quantization: list[str] = [
+        "awq",
+        "gptq",
+        "moe_wna16",
+        "auto_awq",
+        "auto_gptq",
+        "inc",
+        "compressed-tensors",
+    ]
+
+    @classmethod
+    def is_xe_hpg(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_sycl_tla(cls) -> bool:
+        return False
+
+    @classmethod
+    def supports_triton_2d_block_io(cls) -> bool:
+        return False
+
+    @classmethod
+    def supports_fp8(cls) -> bool:
+        return False
+
+    @classmethod
+    def check_if_supports_dtype(cls, dtype: torch.dtype) -> None:
+        if dtype == torch.bfloat16:
+            device_name = cls.get_device_name(0)
+            if is_arc_a7x0_name(device_name) or cls.is_xe_hpg():
+                raise ValueError(
+                    f"Intel Arc A7X0 ({device_name}) does not support native "
+                    "bfloat16 XMX acceleration and has known bfloat16 accuracy "
+                    "issues. Use float16 instead (`--dtype=float16` or `--dtype=half`)."
+                )
+
+    @classmethod
+    def get_optimal_workgroup_config(cls, device_id: int = 0) -> dict[str, int]:
+        """Return dynamic workgroup/XVE tiling hints for A770 (32 Xe) vs A750 (28 Xe)."""
+        info = classify_a7x0_device(device_id)
+        xe_cores = info.xe_cores if info.xe_cores > 0 else A750_XE_CORES
+        xves = info.max_compute_units if info.max_compute_units > 0 else xe_cores * XVES_PER_XE_CORE
+        return {
+            "xe_cores": xe_cores,
+            "max_compute_units": xves,
+            "recommended_cta_multiple": xe_cores,
+            "is_cut_die_a750": int(xe_cores == A750_XE_CORES),
+            "is_full_die_a770": int(xe_cores == A770_XE_CORES),
+        }
+
+    @classmethod
+    def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        # Disable Xe-HPC/Xe2 HW 2D block I/O tensor descriptors unless user forced them
+        if "VLLM_TRITON_USE_TD" not in os.environ:
+            os.environ["VLLM_TRITON_USE_TD"] = "0"
+
+        # Disable Xe2-tuned sampler kernel by default on DG2 unless opted in
+        if "VLLM_XPU_USE_SAMPLER_KERNEL" not in os.environ:
+            os.environ["VLLM_XPU_USE_SAMPLER_KERNEL"] = "0"
+
+        # Auto-coerce HF config bfloat16 -> float16 unless user disables auto-coercion
+        model_config = getattr(vllm_config, "model_config", None)
+        if model_config is not None and getattr(model_config, "dtype", None) == torch.bfloat16:
+            if _env_flag("VLLM_A7X0_AUTO_FP16", default="1"):
+                logger.warning_once(
+                    "Intel Arc A7X0 (Xe-HPG / DG2) detected with dtype=bfloat16; "
+                    "automatically coercing model dtype to torch.float16. "
+                    "Set VLLM_A7X0_AUTO_FP16=0 to reject bfloat16 strictly."
+                )
+                model_config.dtype = torch.float16
+            else:
+                cls.check_if_supports_dtype(torch.bfloat16)
+
+        # Force GatedDeltaNet to FLA Triton path instead of Xe2 SYCL-TLA
+        additional_config = getattr(vllm_config, "additional_config", None)
+        if additional_config is None:
+            vllm_config.additional_config = {"gdn_prefill_backend": "triton"}
+        elif isinstance(additional_config, dict):
+            additional_config.setdefault("gdn_prefill_backend", "triton")
+
+        # Topology diagnostics & heterogeneous A770 + A750 multi-GPU check
+        topology = get_a7x0_topology_info()
+        for warn in topology.warnings:
+            logger.warning_once("%s", warn)
+
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        if parallel_config is not None:
+            world_size = getattr(parallel_config, "world_size", 1)
+            tp_size = getattr(parallel_config, "tensor_parallel_size", 1)
+            if world_size > 1 and _env_flag("VLLM_A7X0_ASSUME_NO_P2P", default="0"):
+                os.environ.setdefault("CCL_ZE_IPC_EXCHANGE", "sockets")
+            if tp_size > 1 and not topology.is_homogeneous:
+                logger.warning_once(
+                    "Running Tensor Parallelism (TP=%d) across heterogeneous Arc A7X0 "
+                    "cards (min VRAM %.1f GiB). Ensure max_model_len and "
+                    "gpu_memory_utilization fit within the smallest 8 GiB card, "
+                    "or use Pipeline Parallelism (--pipeline-parallel-size).",
+                    tp_size,
+                    topology.min_memory_bytes / (1024**3),
+                )
+
+        super().check_and_update_config(vllm_config)
+
+    @classmethod
+    def get_attn_backend_cls(
+        cls,
+        selected_backend: "AttentionBackendEnum",
+        attn_selector_config: "AttentionSelectorConfig",
+        num_heads: int | None = None,
+    ) -> str:
+        kv_cache_dtype = attn_selector_config.kv_cache_dtype
+        if kv_cache_dtype is not None and kv_cache_dtype.startswith("turboquant_"):
+            logger.info_once("Arc A7X0: using TurboQuant attention backend.")
+            return AttentionBackendEnum.TURBOQUANT.get_path()
+
+        if attn_selector_config.use_sparse:
+            raise ValueError(
+                "XPU_MLA_SPARSE relies on Xe2/Xe3 SYCL-TLA kernels and is not "
+                "supported on Intel Arc A7X0 (DG2)."
+            )
+
+        if attn_selector_config.use_mla:
+            if selected_backend == AttentionBackendEnum.FLASH_ATTN_MLA:
+                logger.warning_once(
+                    "Arc A7X0 (DG2) does not support Xe2 FlashAttnMLA; "
+                    "routing to TRITON_MLA."
+                )
+            return AttentionBackendEnum.TRITON_MLA.get_path()
+
+        if selected_backend == AttentionBackendEnum.TORCH_SDPA:
+            return AttentionBackendEnum.TORCH_SDPA.get_path()
+
+        if selected_backend == AttentionBackendEnum.FLASH_ATTN:
+            if _env_flag("VLLM_A7X0_STRICT_BACKEND", default="0"):
+                raise ValueError(
+                    "FLASH_ATTN on XPU requires Xe2/Xe3 SYCL-TLA kernels and is "
+                    "unsupported on Intel Arc A7X0 (DG2). Use TRITON_ATTN."
+                )
+            logger.warning_once(
+                "Arc A7X0 (DG2) cannot execute Xe2/Xe3 FlashAttention SYCL-TLA "
+                "kernels; overriding FLASH_ATTN -> TRITON_ATTN."
+            )
+
+        logger.info_once("Arc A7X0: using TRITON_ATTN backend (VLLM_TRITON_USE_TD=%s).",
+                         os.environ.get("VLLM_TRITON_USE_TD", "0"))
+        return AttentionBackendEnum.TRITON_ATTN.get_path()
+
+    @classmethod
+    def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
+        return [
+            AttentionBackendEnum.TRITON_ATTN,
+            AttentionBackendEnum.TORCH_SDPA,
+        ]
+
+    @classmethod
+    def get_vit_attn_backend(
+        cls,
+        head_size: int,
+        dtype: torch.dtype,
+        backend: "AttentionBackendEnum | None" = None,
+    ) -> "AttentionBackendEnum":
+        if backend == AttentionBackendEnum.TORCH_SDPA:
+            return AttentionBackendEnum.TORCH_SDPA
+        if backend == AttentionBackendEnum.FLASH_ATTN:
+            logger.warning_once(
+                "Arc A7X0 ViT attention: overriding unsupported Xe2 FLASH_ATTN -> TRITON_ATTN."
+            )
+        return AttentionBackendEnum.TRITON_ATTN
