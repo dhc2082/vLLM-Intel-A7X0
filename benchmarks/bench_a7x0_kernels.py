@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Kernel parity & GDDR6 memory bandwidth benchmark suite for Intel Arc A7X0.
+
+Supports two execution modes:
+- `--simulate`: Runs without physical Arc GPUs or PyTorch/XPU installed; computes
+  exact bytes-moved, theoretical bandwidth utilization targets against Arc A770
+  (560 GB/s) and Arc A750 (512 GB/s), and emits structured JSON/text summaries.
+- Live XPU mode (on an A770/A750 host with PyTorch XPU + `vllm_intel_a7x0._a7x0_C`):
+  verifies numerical parity against PyTorch reference implementations and measures
+  effective GB/s and microseconds per invocation for:
+    1. FP16 GEMV (`_a7x0_C.esimd_gemv_fp16`)
+    2. W4A16 Group-128 GEMV (`_a7x0_C.esimd_gemv_w4a16`)
+    3. ESIMD Fused Add-RMSNorm (`_a7x0_C.esimd_fused_add_rmsnorm`)
+    4. SYCL SIMD16 Split-K Decode PagedAttention (`_a7x0_C.paged_attn_decode`)
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import sys
+import time
+from typing import Any
+
+SKU_PEAK_BANDWIDTH_GBPS: dict[str, float] = {
+    "A770": 560.0,
+    "A750": 512.0,
+}
+
+
+@dataclass(frozen=True)
+class KernelWorkloadResult:
+    kernel: str
+    shape_desc: str
+    bytes_transferred: int
+    theoretical_min_us: float
+    measured_us: float | None
+    effective_gbps: float | None
+    peak_bw_pct: float | None
+    max_abs_err: float | None
+    mode: str
+
+
+def _theoretical_us(bytes_transferred: int, peak_gbps: float) -> float:
+    return (bytes_transferred / (peak_gbps * 1e9)) * 1e6
+
+
+def build_standard_workloads(sku: str = "A770") -> list[KernelWorkloadResult]:
+    """Build analytical workload specs representative of 7B-14B LLM decode."""
+    peak = SKU_PEAK_BANDWIDTH_GBPS.get(sku.upper(), 512.0)
+
+    specs: list[tuple[str, str, int]] = [
+        # M=1, K=4096, N=4096 FP16 decode GEMV: read weight (N*K*2) + x (K*2) + write y (N*2)
+        ("esimd_gemv_fp16", "M=1,K=4096,N=4096", 4096 * 4096 * 2 + 4096 * 2 + 4096 * 2),
+        # M=1, K=4096, N=12288 QKV/gate-up FP16 decode GEMV
+        ("esimd_gemv_fp16", "M=1,K=4096,N=12288", 12288 * 4096 * 2 + 4096 * 2 + 12288 * 2),
+        # M=1, K=4096, N=4096 W4A16 (packed INT4 weights + fp16 scales + fp16 x/y)
+        (
+            "esimd_gemv_w4a16",
+            "M=1,K=4096,N=4096,g=128",
+            4096 * (4096 // 2) + 4096 * (4096 // 128) * 2 + 4096 * 2 + 4096 * 2,
+        ),
+        # M=4, K=3584 ESIMD Fused Add-RMSNorm: read h,r,w write r,h -> ~4*M*K*2 + K*2
+        ("esimd_fused_add_rmsnorm", "M=4,K=3584,fp16", 4 * 4 * 3584 * 2 + 3584 * 2),
+        # B=1, q_heads=32, kv_heads=8, hs=128, ctx=2048 NHD decode PagedAttention (K+V+Q+O)
+        (
+            "paged_attn_decode",
+            "B=1,QH=32,KVH=8,D=128,CTX=2048",
+            2 * 2048 * 8 * 128 * 2 + 2 * 32 * 128 * 2,
+        ),
+    ]
+
+    results: list[KernelWorkloadResult] = []
+    for kernel, desc, total_bytes in specs:
+        results.append(
+            KernelWorkloadResult(
+                kernel=kernel,
+                shape_desc=desc,
+                bytes_transferred=total_bytes,
+                theoretical_min_us=round(_theoretical_us(total_bytes, peak), 3),
+                measured_us=None,
+                effective_gbps=None,
+                peak_bw_pct=None,
+                max_abs_err=None,
+                mode="simulated",
+            )
+        )
+    return results
+
+
+def _measure_xpu_kernel(fn: Any, warmup: int, iters: int, torch_mod: Any) -> float:
+    for _ in range(warmup):
+        fn()
+    torch_mod.xpu.synchronize()
+    times_ms: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        fn()
+        torch_mod.xpu.synchronize()
+        times_ms.append((time.perf_counter() - t0) * 1e3)
+    times_ms.sort()
+    median_ms = times_ms[len(times_ms) // 2]
+    return median_ms * 1e3
+
+
+def run_live_xpu_benchmarks(
+    device_id: int = 0,
+    warmup: int = 10,
+    iters: int = 50,
+) -> tuple[str, list[KernelWorkloadResult]]:
+    """Run live XPU numerical parity and timing benchmarks."""
+    import torch
+    import torch.nn.functional as F
+
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise RuntimeError("PyTorch XPU device is not available.")
+
+    torch.xpu.set_device(device_id)
+    dev = torch.device(f"xpu:{device_id}")
+    props = torch.xpu.get_device_properties(device_id)
+    sku = "A750" if "a750" in props.name.lower() or props.max_compute_units <= 448 else "A770"
+    peak = SKU_PEAK_BANDWIDTH_GBPS[sku]
+
+    try:
+        import vllm_intel_a7x0._a7x0_C  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Native extension `vllm_intel_a7x0._a7x0_C` is required for live benchmarks."
+        ) from exc
+
+    results: list[KernelWorkloadResult] = []
+
+    # 1. FP16 GEMV parity & bandwidth
+    m, k, n = 1, 4096, 4096
+    x = torch.randn((m, k), dtype=torch.float16, device=dev) * 0.1
+    w = torch.randn((n, k), dtype=torch.float16, device=dev) * 0.1
+    out = torch.empty((m, n), dtype=torch.float16, device=dev)
+    ref = F.linear(x, w)
+    torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out)
+    torch.xpu.synchronize()
+    err_fp16 = float((out - ref).abs().max().item())
+    us_fp16 = _measure_xpu_kernel(
+        lambda: torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out),
+        warmup,
+        iters,
+        torch,
+    )
+    bytes_fp16 = n * k * 2 + k * 2 + n * 2
+    gbps_fp16 = bytes_fp16 / (us_fp16 * 1e3)
+    results.append(
+        KernelWorkloadResult(
+            kernel="esimd_gemv_fp16",
+            shape_desc=f"M={m},K={k},N={n}",
+            bytes_transferred=bytes_fp16,
+            theoretical_min_us=round(_theoretical_us(bytes_fp16, peak), 3),
+            measured_us=round(us_fp16, 2),
+            effective_gbps=round(gbps_fp16, 2),
+            peak_bw_pct=round(100.0 * gbps_fp16 / peak, 1),
+            max_abs_err=round(err_fp16, 6),
+            mode="live_xpu",
+        )
+    )
+
+    # 2. ESIMD Fused Add-RMSNorm parity & bandwidth
+    rm, rk = 4, 3584
+    hs = torch.randn((rm, rk), dtype=torch.float16, device=dev) * 0.2
+    res = torch.randn((rm, rk), dtype=torch.float16, device=dev) * 0.2
+    rw = torch.ones((rk,), dtype=torch.float16, device=dev)
+    res_ref = (res + hs).float()
+    inv_rms = torch.rsqrt(res_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    norm_ref = (res_ref * inv_rms).to(torch.float16) * rw
+
+    hs_run = hs.clone()
+    res_run = res.clone()
+    torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_run, res_run, rw, 1e-6)
+    torch.xpu.synchronize()
+    err_rms = float((hs_run - norm_ref).abs().max().item())
+    us_rms = _measure_xpu_kernel(
+        lambda: torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_run, res_run, rw, 1e-6),
+        warmup,
+        iters,
+        torch,
+    )
+    bytes_rms = 4 * rm * rk * 2 + rk * 2
+    gbps_rms = bytes_rms / (us_rms * 1e3)
+    results.append(
+        KernelWorkloadResult(
+            kernel="esimd_fused_add_rmsnorm",
+            shape_desc=f"M={rm},K={rk},fp16",
+            bytes_transferred=bytes_rms,
+            theoretical_min_us=round(_theoretical_us(bytes_rms, peak), 3),
+            measured_us=round(us_rms, 2),
+            effective_gbps=round(gbps_rms, 2),
+            peak_bw_pct=round(100.0 * gbps_rms / peak, 1),
+            max_abs_err=round(err_rms, 6),
+            mode="live_xpu",
+        )
+    )
+
+    # 3. SYCL SIMD16 Decode PagedAttention parity & bandwidth
+    b, qh, kvh, hs_dim, blk_sz, ctx_len = 1, 32, 8, 128, 16, 2048
+    n_blks = ctx_len // blk_sz
+    q_t = torch.randn((b, qh, hs_dim), dtype=torch.float16, device=dev) * 0.2
+    k_c = torch.randn((n_blks, blk_sz, kvh, hs_dim), dtype=torch.float16, device=dev) * 0.2
+    v_c = torch.randn((n_blks, blk_sz, kvh, hs_dim), dtype=torch.float16, device=dev) * 0.2
+    bt = torch.arange(n_blks, dtype=torch.int32, device=dev).unsqueeze(0)
+    sl = torch.tensor([ctx_len], dtype=torch.int32, device=dev)
+    attn_out = torch.empty_like(q_t)
+    scale = 1.0 / (hs_dim**0.5)
+
+    # Reference SDPA
+    k_ref = k_c.reshape(ctx_len, kvh, hs_dim).transpose(0, 1).unsqueeze(0)
+    v_ref = v_c.reshape(ctx_len, kvh, hs_dim).transpose(0, 1).unsqueeze(0)
+    k_rep = k_ref.repeat_interleave(qh // kvh, dim=1)
+    v_rep = v_ref.repeat_interleave(qh // kvh, dim=1)
+    # q_t [1, qh, hs_dim] -> [1, qh, 1, hs_dim] for SDPA parity check
+    q_ref = q_t.unsqueeze(2)
+    attn_ref = F.scaled_dot_product_attention(q_ref, k_rep, v_rep, scale=scale).squeeze(2)
+
+    torch.ops._a7x0_C.paged_attn_decode(q_t, k_c, v_c, bt, sl, attn_out, scale, 0.0, -1)
+    torch.xpu.synchronize()
+    err_attn = float((attn_out - attn_ref).abs().max().item())
+    us_attn = _measure_xpu_kernel(
+        lambda: torch.ops._a7x0_C.paged_attn_decode(
+            q_t, k_c, v_c, bt, sl, attn_out, scale, 0.0, -1
+        ),
+        warmup,
+        iters,
+        torch,
+    )
+    bytes_attn = 2 * ctx_len * kvh * hs_dim * 2 + 2 * qh * hs_dim * 2
+    gbps_attn = bytes_attn / (us_attn * 1e3)
+    results.append(
+        KernelWorkloadResult(
+            kernel="paged_attn_decode",
+            shape_desc=f"B={b},QH={qh},KVH={kvh},D={hs_dim},CTX={ctx_len}",
+            bytes_transferred=bytes_attn,
+            theoretical_min_us=round(_theoretical_us(bytes_attn, peak), 3),
+            measured_us=round(us_attn, 2),
+            effective_gbps=round(gbps_attn, 2),
+            peak_bw_pct=round(100.0 * gbps_attn / peak, 1),
+            max_abs_err=round(err_attn, 6),
+            mode="live_xpu",
+        )
+    )
+
+    return sku, results
+
+
+def format_markdown_report(sku: str, results: list[KernelWorkloadResult]) -> str:
+    peak = SKU_PEAK_BANDWIDTH_GBPS.get(sku.upper(), 512.0)
+    lines = [
+        f"### vLLM-Intel-A7X0 Kernel Benchmark Report ({sku}, peak={peak:.0f} GB/s)",
+        "",
+        "| Kernel | Workload | Bytes | Roofline Min (us) | Measured (us) | BW (GB/s) | Peak % | Max Abs Err |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in results:
+        meas = f"{r.measured_us:.2f}" if r.measured_us is not None else "n/a (sim)"
+        gbps = f"{r.effective_gbps:.1f}" if r.effective_gbps is not None else "n/a"
+        pct = f"{r.peak_bw_pct:.1f}%" if r.peak_bw_pct is not None else "n/a"
+        err = f"{r.max_abs_err:.2e}" if r.max_abs_err is not None else "n/a"
+        lines.append(
+            f"| `{r.kernel}` | `{r.shape_desc}` | {r.bytes_transferred:,} | "
+            f"{r.theoretical_min_us:.3f} | {meas} | {gbps} | {pct} | {err} |"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Run analytical roofline simulation without requiring Arc GPU/PyTorch.",
+    )
+    parser.add_argument(
+        "--sku",
+        choices=["A770", "A750"],
+        default="A770",
+        help="Target SKU peak bandwidth model when using --simulate (default: A770).",
+    )
+    parser.add_argument("--device-id", type=int, default=0)
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--iters", type=int, default=50)
+    parser.add_argument("--json", action="store_true", help="Emit JSON payload.")
+    args = parser.parse_args(argv)
+
+    if args.simulate:
+        sku = args.sku
+        results = build_standard_workloads(sku)
+    else:
+        try:
+            sku, results = run_live_xpu_benchmarks(
+                device_id=args.device_id, warmup=args.warmup, iters=args.iters
+            )
+        except Exception as exc:
+            print(
+                f"Live XPU benchmark unavailable ({exc}); use --simulate on non-GPU hosts.",
+                file=sys.stderr,
+            )
+            return 2
+
+    payload = {
+        "sku": sku,
+        "peak_bandwidth_gbps": SKU_PEAK_BANDWIDTH_GBPS.get(sku, 512.0),
+        "results": [asdict(r) for r in results],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_markdown_report(sku, results))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

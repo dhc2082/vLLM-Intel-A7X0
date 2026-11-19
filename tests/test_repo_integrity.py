@@ -21,7 +21,12 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         self.assertEqual(increment_version("1.999.9"), "2.000.0")
 
     def test_python_files_ast_valid(self) -> None:
-        for py_dir in (ROOT_DIR / "python", ROOT_DIR / "scripts", ROOT_DIR / "tests"):
+        for py_dir in (
+            ROOT_DIR / "python",
+            ROOT_DIR / "scripts",
+            ROOT_DIR / "benchmarks",
+            ROOT_DIR / "tests",
+        ):
             for py_file in py_dir.rglob("*.py"):
                 source = py_file.read_text(encoding="utf-8")
                 ast.parse(source, filename=str(py_file))

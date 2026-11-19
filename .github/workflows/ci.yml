@@ -1,0 +1,37 @@
+name: vLLM-Intel-A7X0 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify upstream monorepo lock and file limits
+        run: python3 -B scripts/verify_monorepo.py
+
+      - name: Dry-run all upstream patches against third_party/
+        run: bash scripts/apply_patches.sh --check
+
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+
+      - name: Run full unit test suite
+        run: python3 -B -m unittest discover -s tests -v
+
+      - name: Verify benchmark simulation & serving plan dry-run
+        run: |
+          python3 -B benchmarks/bench_a7x0_kernels.py --simulate --sku A770 --json >/dev/null
+          python3 -B benchmarks/bench_a7x0_kernels.py --simulate --sku A750 --json >/dev/null
+          python3 -B benchmarks/bench_a7x0_serving.py --profile mixed-pp2 --dry-run --json >/dev/null

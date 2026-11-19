@@ -26,6 +26,12 @@
 !docker/**
 !tests/
 !tests/**
+!benchmarks/
+!benchmarks/**
+!docs/
+!docs/**
+!.github/
+!.github/**
 !third_party/
 !third_party/**
 
