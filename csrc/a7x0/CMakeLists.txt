@@ -14,12 +14,20 @@ set(VLLM_A7X0_AOT_DEVICES
 set(A7X0_SYCL_SOURCES
     "esimd_gemv_w4a16.sycl"
     "esimd_gemv_fp16.sycl"
+    "esimd_rmsnorm_a7x0.sycl"
+    "sycl_paged_attn_a7x0.sycl"
     "esimd_int4_ops.cpp"
     "esimd_fp16_ops.cpp"
+    "esimd_rmsnorm_ops.cpp"
+    "sycl_paged_attn_ops.cpp"
     "torch_bindings.cpp")
 
-set_source_files_properties("esimd_gemv_w4a16.sycl" "esimd_gemv_fp16.sycl"
-                            PROPERTIES LANGUAGE CXX)
+set_source_files_properties(
+    "esimd_gemv_w4a16.sycl"
+    "esimd_gemv_fp16.sycl"
+    "esimd_rmsnorm_a7x0.sycl"
+    "sycl_paged_attn_a7x0.sycl"
+    PROPERTIES LANGUAGE CXX)
 
 python_add_library(_a7x0_C MODULE ${A7X0_SYCL_SOURCES})
 target_include_directories(_a7x0_C PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}

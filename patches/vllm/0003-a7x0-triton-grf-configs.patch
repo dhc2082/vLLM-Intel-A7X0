@@ -1,0 +1,70 @@
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -44,6 +44,15 @@
+ 
+     is_gfx1201 = on_gfx1201()
+     is_gfx1100 = on_gfx1100()
++
++
++def _is_xpu_dg2_platform() -> bool:
++    if not current_platform.is_xpu():
++        return False
++    is_xe_hpg_fn = getattr(current_platform, "is_xe_hpg", None)
++    if callable(is_xe_hpg_fn):
++        return bool(is_xe_hpg_fn())
++    return False
+ 
+ # The tables are keyed by the padded head size (next power of 2), which the kernel's
+ # tiles use: head_size 96 runs as 128, 192 as 256.
+@@ -1353,6 +1362,51 @@
+                 )
+                 if config is not None:
+                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
++    elif _is_xpu_dg2_platform() and not is_batch_invariant:
++        # Intel Arc A7X0 (ACM-G10 / DG2 / Xe-HPG): 128 GRFs/thread, no
++        # SPV_INTEL_2d_block_io or async SLM prefetch -> clamp num_stages=1,
++        # narrow TILE_SIZE, and cap warps to eliminate GRF register spilling.
++        is_fp8_kv = kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
++        try:
++            from vllm_intel_a7x0.triton_a7x0_config import get_dg2_triton_attn_config
++
++            dg2_cfg = get_dg2_triton_attn_config(
++                head_size_padded=head_size_padded,
++                max_seqlen_q=max_seqlen_q,
++                is_3d=use_3d,
++                element_size=q.element_size(),
++                is_fp8_kv=is_fp8_kv,
++            )
++            dg2_tile = dg2_cfg.tile_size
++            launch_num_warps = dg2_cfg.num_warps
++            launch_num_stages = dg2_cfg.num_stages
++            dg2_block_m = dg2_cfg.block_m
++        except ImportError:
++            min_tile = 32 if (q.element_size() == 1 or is_fp8_kv) else 16
++            if not use_3d and max_seqlen_q > 1 and head_size_padded <= 64:
++                dg2_tile, launch_num_warps, launch_num_stages = 32, 4, 1
++            elif head_size_padded <= 64:
++                dg2_tile, launch_num_warps, launch_num_stages = max(16, min_tile), 4, 1
++            elif head_size_padded <= 128:
++                dg2_tile = max(16, min_tile)
++                launch_num_warps = 4 if (not use_3d and max_seqlen_q > 1) else 2
++                launch_num_stages = 1
++            else:
++                dg2_tile, launch_num_warps, launch_num_stages = max(16, min_tile), 2, 1
++            dg2_block_m = (
++                16
++                if (not use_3d and max_seqlen_q >= 256 and head_size_padded >= 256)
++                else None
++            )
++
++        if use_3d:
++            TILE_SIZE_DECODE = min(dg2_tile, block_size) if use_td else dg2_tile
++        else:
++            TILE_SIZE_PREFILL = min(dg2_tile, block_size) if use_td else dg2_tile
++            if dg2_block_m is not None and num_queries_per_kv <= 16:
++                BLOCK_M = dg2_block_m
++                BLOCK_Q = BLOCK_M // num_queries_per_kv
++                total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+ 
+     # The kernel signature is the same for 2D and 3D — only the launch
+     # grid + a handful of constexpr toggles differ.  Per-token-head scale

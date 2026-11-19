@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native ESIMD Fused Add-RMSNorm & RMSNorm kernels for Intel Arc A7X0 (DG2/Xe-HPG).
+//
+// Constraints respected for ACM-G10 / DG2 (A770 32 Xe-cores, A750 28 Xe-cores):
+// - Pure 128-GRF safe chunk widths (VL=256/128/64/16 in fp16 -> <= 32 GRF fp32 accumulators)
+// - Uses 1D block_load / block_store (no SPV_INTEL_2d_block_io required)
+// - Pure FP32 reduction + rsqrt (no FP64 operations)
+// - Exact scalar tail support when hidden_size is not a power-of-2 multiple
+
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+
+#include <c10/xpu/XPUStream.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+
+namespace vllm_a7x0 {
+
+namespace esimd = sycl::ext::intel::esimd;
+using fp16 = sycl::half;
+
+namespace {
+
+template <int VL, bool HAS_WEIGHT>
+struct EsimdFusedAddRmsNormKernel {
+    fp16* hidden_ptr;
+    fp16* residual_ptr;
+    const fp16* weight_ptr;
+    int64_t rows;
+    int64_t K;
+    float eps;
+
+    void operator()(sycl::nd_item<1> item) const SYCL_ESIMD_KERNEL {
+        const int64_t row = static_cast<int64_t>(item.get_group(0));
+        if (row >= rows) {
+            return;
+        }
+
+        const int64_t base = row * K;
+        const int64_t k_aligned = (K / VL) * VL;
+
+        // Pass 1: residual += hidden in-place and accumulate sum(residual^2) in FP32
+        float sum_sq = 0.0f;
+        for (int64_t k = 0; k < k_aligned; k += VL) {
+            esimd::simd<float, VL> h =
+                esimd::block_load<fp16, VL>(hidden_ptr + base + k);
+            esimd::simd<float, VL> r =
+                esimd::block_load<fp16, VL>(residual_ptr + base + k);
+            esimd::simd<float, VL> added = h + r;
+            esimd::block_store<fp16, VL>(
+                residual_ptr + base + k, esimd::simd<fp16, VL>(added));
+
+            esimd::simd<float, VL> sq = added * added;
+            sum_sq += esimd::reduce<float>(sq, std::plus<>());
+        }
+
+        for (int64_t k = k_aligned; k < K; ++k) {
+            const float h = static_cast<float>(hidden_ptr[base + k]);
+            const float r = static_cast<float>(residual_ptr[base + k]);
+            const float added = h + r;
+            residual_ptr[base + k] = static_cast<fp16>(added);
+            sum_sq += added * added;
+        }
+
+        const float mean_sq = sum_sq / static_cast<float>(K) + eps;
+        const float inv_rms = esimd::rsqrt(esimd::simd<float, 8>(mean_sq))[0];
+
+        // Pass 2: normalize and write to hidden_ptr
+        for (int64_t k = 0; k < k_aligned; k += VL) {
+            esimd::simd<float, VL> r =
+                esimd::block_load<fp16, VL>(residual_ptr + base + k);
+            esimd::simd<float, VL> normed = r * inv_rms;
+            if constexpr (HAS_WEIGHT) {
+                esimd::simd<float, VL> w =
+                    esimd::block_load<fp16, VL>(weight_ptr + k);
+                normed = normed * w;
+            }
+            esimd::block_store<fp16, VL>(
+                hidden_ptr + base + k, esimd::simd<fp16, VL>(normed));
+        }
+
+        for (int64_t k = k_aligned; k < K; ++k) {
+            const float r = static_cast<float>(residual_ptr[base + k]);
+            float normed = r * inv_rms;
+            if constexpr (HAS_WEIGHT) {
+                normed *= static_cast<float>(weight_ptr[k]);
+            }
+            hidden_ptr[base + k] = static_cast<fp16>(normed);
+        }
+    }
+};
+
+template <int VL, bool HAS_WEIGHT>
+struct EsimdRmsNormKernel {
+    const fp16* input_ptr;
+    const fp16* weight_ptr;
+    fp16* output_ptr;
+    int64_t rows;
+    int64_t K;
+    float eps;
+
+    void operator()(sycl::nd_item<1> item) const SYCL_ESIMD_KERNEL {
+        const int64_t row = static_cast<int64_t>(item.get_group(0));
+        if (row >= rows) {
+            return;
+        }
+
+        const int64_t base = row * K;
+        const int64_t k_aligned = (K / VL) * VL;
+
+        float sum_sq = 0.0f;
+        for (int64_t k = 0; k < k_aligned; k += VL) {
+            esimd::simd<float, VL> x =
+                esimd::block_load<fp16, VL>(input_ptr + base + k);
+            esimd::simd<float, VL> sq = x * x;
+            sum_sq += esimd::reduce<float>(sq, std::plus<>());
+        }
+
+        for (int64_t k = k_aligned; k < K; ++k) {
+            const float x = static_cast<float>(input_ptr[base + k]);
+            sum_sq += x * x;
+        }
+
+        const float mean_sq = sum_sq / static_cast<float>(K) + eps;
+        const float inv_rms = esimd::rsqrt(esimd::simd<float, 8>(mean_sq))[0];
+
+        for (int64_t k = 0; k < k_aligned; k += VL) {
+            esimd::simd<float, VL> x =
+                esimd::block_load<fp16, VL>(input_ptr + base + k);
+            esimd::simd<float, VL> normed = x * inv_rms;
+            if constexpr (HAS_WEIGHT) {
+                esimd::simd<float, VL> w =
+                    esimd::block_load<fp16, VL>(weight_ptr + k);
+                normed = normed * w;
+            }
+            esimd::block_store<fp16, VL>(
+                output_ptr + base + k, esimd::simd<fp16, VL>(normed));
+        }
+
+        for (int64_t k = k_aligned; k < K; ++k) {
+            const float x = static_cast<float>(input_ptr[base + k]);
+            float normed = x * inv_rms;
+            if constexpr (HAS_WEIGHT) {
+                normed *= static_cast<float>(weight_ptr[k]);
+            }
+            output_ptr[base + k] = static_cast<fp16>(normed);
+        }
+    }
+};
+
+template <int VL, bool HAS_WEIGHT>
+void submit_fused_add_rmsnorm(
+    sycl::queue& q,
+    fp16* hidden,
+    fp16* residual,
+    const fp16* weight,
+    int64_t rows,
+    int64_t hidden_size,
+    float eps) {
+    q.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>({static_cast<size_t>(rows)}, {1}),
+            EsimdFusedAddRmsNormKernel<VL, HAS_WEIGHT>{
+                hidden, residual, weight, rows, hidden_size, eps});
+    });
+}
+
+template <int VL, bool HAS_WEIGHT>
+void submit_rmsnorm(
+    sycl::queue& q,
+    const fp16* input,
+    const fp16* weight,
+    fp16* output,
+    int64_t rows,
+    int64_t hidden_size,
+    float eps) {
+    q.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>({static_cast<size_t>(rows)}, {1}),
+            EsimdRmsNormKernel<VL, HAS_WEIGHT>{
+                input, weight, output, rows, hidden_size, eps});
+    });
+}
+
+template <bool HAS_WEIGHT>
+void dispatch_fused_add_rmsnorm_vl(
+    sycl::queue& q,
+    fp16* hidden,
+    fp16* residual,
+    const fp16* weight,
+    int64_t rows,
+    int64_t hidden_size,
+    float eps) {
+    if (hidden_size >= 256 && (hidden_size % 256 == 0)) {
+        submit_fused_add_rmsnorm<256, HAS_WEIGHT>(
+            q, hidden, residual, weight, rows, hidden_size, eps);
+    } else if (hidden_size >= 128 && (hidden_size % 128 == 0)) {
+        submit_fused_add_rmsnorm<128, HAS_WEIGHT>(
+            q, hidden, residual, weight, rows, hidden_size, eps);
+    } else if (hidden_size >= 64) {
+        submit_fused_add_rmsnorm<64, HAS_WEIGHT>(
+            q, hidden, residual, weight, rows, hidden_size, eps);
+    } else {
+        submit_fused_add_rmsnorm<16, HAS_WEIGHT>(
+            q, hidden, residual, weight, rows, hidden_size, eps);
+    }
+}
+
+template <bool HAS_WEIGHT>
+void dispatch_rmsnorm_vl(
+    sycl::queue& q,
+    const fp16* input,
+    const fp16* weight,
+    fp16* output,
+    int64_t rows,
+    int64_t hidden_size,
+    float eps) {
+    if (hidden_size >= 256 && (hidden_size % 256 == 0)) {
+        submit_rmsnorm<256, HAS_WEIGHT>(
+            q, input, weight, output, rows, hidden_size, eps);
+    } else if (hidden_size >= 128 && (hidden_size % 128 == 0)) {
+        submit_rmsnorm<128, HAS_WEIGHT>(
+            q, input, weight, output, rows, hidden_size, eps);
+    } else if (hidden_size >= 64) {
+        submit_rmsnorm<64, HAS_WEIGHT>(
+            q, input, weight, output, rows, hidden_size, eps);
+    } else {
+        submit_rmsnorm<16, HAS_WEIGHT>(
+            q, input, weight, output, rows, hidden_size, eps);
+    }
+}
+
+}  // namespace
+
+void launch_esimd_fused_add_rmsnorm_fp16(
+    void* hidden_ptr,
+    void* residual_ptr,
+    const void* weight_ptr,
+    int64_t rows,
+    int64_t hidden_size,
+    double eps,
+    int64_t device_index) {
+    if (rows <= 0 || hidden_size <= 0) {
+        return;
+    }
+    auto& q = c10::xpu::getCurrentXPUStream(device_index).queue();
+    auto* hidden = reinterpret_cast<fp16*>(hidden_ptr);
+    auto* residual = reinterpret_cast<fp16*>(residual_ptr);
+    const auto* weight = reinterpret_cast<const fp16*>(weight_ptr);
+    const float eps_f = static_cast<float>(eps);
+
+    if (weight != nullptr) {
+        dispatch_fused_add_rmsnorm_vl<true>(
+            q, hidden, residual, weight, rows, hidden_size, eps_f);
+    } else {
+        dispatch_fused_add_rmsnorm_vl<false>(
+            q, hidden, residual, nullptr, rows, hidden_size, eps_f);
+    }
+}
+
+void launch_esimd_rmsnorm_fp16(
+    const void* input_ptr,
+    const void* weight_ptr,
+    void* output_ptr,
+    int64_t rows,
+    int64_t hidden_size,
+    double eps,
+    int64_t device_index) {
+    if (rows <= 0 || hidden_size <= 0) {
+        return;
+    }
+    auto& q = c10::xpu::getCurrentXPUStream(device_index).queue();
+    const auto* input = reinterpret_cast<const fp16*>(input_ptr);
+    const auto* weight = reinterpret_cast<const fp16*>(weight_ptr);
+    auto* output = reinterpret_cast<fp16*>(output_ptr);
+    const float eps_f = static_cast<float>(eps);
+
+    if (weight != nullptr) {
+        dispatch_rmsnorm_vl<true>(
+            q, input, weight, output, rows, hidden_size, eps_f);
+    } else {
+        dispatch_rmsnorm_vl<false>(
+            q, input, nullptr, output, rows, hidden_size, eps_f);
+    }
+}
+
+}  // namespace vllm_a7x0

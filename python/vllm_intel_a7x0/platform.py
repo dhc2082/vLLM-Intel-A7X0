@@ -219,6 +219,26 @@ class ArcA7X0Platform(XPUPlatform):
         super().check_and_update_config(vllm_config)
 
     @classmethod
+    def get_triton_attn_dg2_config(
+        cls,
+        head_size_padded: int,
+        max_seqlen_q: int,
+        is_3d: bool,
+        element_size: int = 2,
+        is_fp8_kv: bool = False,
+    ) -> Any:
+        """Return 128-GRF safe Triton unified_attention launch parameters."""
+        from .triton_a7x0_config import get_dg2_triton_attn_config
+
+        return get_dg2_triton_attn_config(
+            head_size_padded=head_size_padded,
+            max_seqlen_q=max_seqlen_q,
+            is_3d=is_3d,
+            element_size=element_size,
+            is_fp8_kv=is_fp8_kv,
+        )
+
+    @classmethod
     def get_attn_backend_cls(
         cls,
         selected_backend: "AttentionBackendEnum",
@@ -256,6 +276,21 @@ class ArcA7X0Platform(XPUPlatform):
             logger.warning_once(
                 "Arc A7X0 (DG2) cannot execute Xe2/Xe3 FlashAttention SYCL-TLA "
                 "kernels; overriding FLASH_ATTN -> TRITON_ATTN."
+            )
+
+        if _env_flag("VLLM_A7X0_USE_CUSTOM_ATTN", default="0"):
+            from .paged_attn_a7x0 import get_a7x0_attention_backend_path
+
+            custom_path = get_a7x0_attention_backend_path()
+            if custom_path is not None:
+                logger.info_once(
+                    "Arc A7X0: using hybrid A7X0AttentionBackend "
+                    "(SYCL SIMD16 decode + DG2-tuned TRITON_ATTN prefill)."
+                )
+                return custom_path
+            logger.warning_once(
+                "VLLM_A7X0_USE_CUSTOM_ATTN=1 requested but `_a7x0_C.paged_attn_decode` "
+                "is unavailable; falling back to TRITON_ATTN."
             )
 
         logger.info_once(

@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native Xe-HPG (DG2) SYCL SIMD16 Split-K Decode PagedAttention kernel.
+//
+// Matches vLLM XPU's NHD KV cache logical layout:
+//   query:       [num_seqs, num_query_heads, head_size]
+//   key_cache:   [num_blocks, block_size, num_kv_heads, head_size] (strided NHD)
+//   value_cache: [num_blocks, block_size, num_kv_heads, head_size] (strided NHD)
+//   block_table: [num_seqs, max_num_blocks_per_seq] (int32)
+//   seq_lens:    [num_seqs] (int32)
+//   output:      [num_seqs, num_query_heads, head_size]
+//
+// Designed for Arc A770 (32 Xe-cores) & A750 (28 Xe-cores):
+// - Subgroup size = 16 (SIMD16 native XVE execution width)
+// - 16 subgroups per workgroup split context length inside Shared Local Memory
+//   (no FP64, no SPV_INTEL_2d_block_io, <= 32 GRF accumulator pressure)
+// - Dynamic WG grid over (num_seqs * num_query_heads) with zero extra
+//   scratch allocation and support for non-power-of-two heads (e.g. head_size=96)
+
+#include <sycl/sycl.hpp>
+
+#include <c10/xpu/XPUStream.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace vllm_a7x0 {
+
+using fp16 = sycl::half;
+
+namespace {
+
+constexpr int kSgSize = 16;
+constexpr int kNumSg = 16;
+constexpr int kWgSize = kSgSize * kNumSg;
+constexpr int kMaxHeadSize = 256;
+constexpr int kMaxRegsPerLane = kMaxHeadSize / kSgSize;
+
+}  // namespace
+
+void launch_sycl_paged_attn_decode_fp16(
+    const void* query_ptr,
+    const void* key_cache_ptr,
+    const void* value_cache_ptr,
+    const int32_t* block_table_ptr,
+    const int32_t* seq_lens_ptr,
+    void* output_ptr,
+    int64_t num_seqs,
+    int64_t num_query_heads,
+    int64_t num_kv_heads,
+    int64_t head_size,
+    int64_t block_size,
+    int64_t max_num_blocks_per_seq,
+    int64_t q_stride0,
+    int64_t q_stride1,
+    int64_t q_stride2,
+    int64_t k_stride0,
+    int64_t k_stride1,
+    int64_t k_stride2,
+    int64_t k_stride3,
+    int64_t v_stride0,
+    int64_t v_stride1,
+    int64_t v_stride2,
+    int64_t v_stride3,
+    int64_t out_stride0,
+    int64_t out_stride1,
+    int64_t out_stride2,
+    int64_t block_table_stride0,
+    double scale,
+    double softcap,
+    int64_t sliding_window,
+    int64_t device_index) {
+    if (num_seqs <= 0 || num_query_heads <= 0 || head_size <= 0) {
+        return;
+    }
+
+    auto& q = c10::xpu::getCurrentXPUStream(device_index).queue();
+
+    const fp16* q_ptr = reinterpret_cast<const fp16*>(query_ptr);
+    const fp16* k_ptr = reinterpret_cast<const fp16*>(key_cache_ptr);
+    const fp16* v_ptr = reinterpret_cast<const fp16*>(value_cache_ptr);
+    fp16* o_ptr = reinterpret_cast<fp16*>(output_ptr);
+
+    const int num_q_heads = static_cast<int>(num_query_heads);
+    const int num_queries_per_kv =
+        static_cast<int>(num_query_heads / num_kv_heads);
+    const int hs = static_cast<int>(head_size);
+    const int blk_sz = static_cast<int>(block_size);
+    const int max_blks = static_cast<int>(max_num_blocks_per_seq);
+    const int bt_stride = static_cast<int>(block_table_stride0);
+    const float scale_f = static_cast<float>(scale);
+    const float softcap_f = static_cast<float>(softcap);
+    const int sw = static_cast<int>(sliding_window);
+    const size_t total_wgs =
+        static_cast<size_t>(num_seqs) * static_cast<size_t>(num_q_heads);
+
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> slm_m(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<float, 1> slm_l(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<float, 1> slm_acc(
+            sycl::range<1>(static_cast<size_t>(kNumSg) * static_cast<size_t>(hs)),
+            cgh);
+
+        cgh.parallel_for(
+            sycl::nd_range<1>(
+                sycl::range<1>(total_wgs * static_cast<size_t>(kWgSize)),
+                sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(kSgSize)]] {
+                const int wg_id = static_cast<int>(item.get_group(0));
+                const int seq_idx = wg_id / num_q_heads;
+                const int q_head_idx = wg_id - seq_idx * num_q_heads;
+                const int kv_head_idx = q_head_idx / num_queries_per_kv;
+
+                auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+
+                const int seq_len = static_cast<int>(seq_lens_ptr[seq_idx]);
+                const int start_tok =
+                    (sw > 0 && seq_len > sw) ? (seq_len - sw) : 0;
+
+                const int num_iters_r = (hs + kSgSize - 1) / kSgSize;
+                float q_reg[kMaxRegsPerLane];
+                float acc_reg[kMaxRegsPerLane];
+
+                const int64_t q_base =
+                    static_cast<int64_t>(seq_idx) * q_stride0 +
+                    static_cast<int64_t>(q_head_idx) * q_stride1;
+
+                for (int r = 0; r < num_iters_r; ++r) {
+                    const int d = lane + r * kSgSize;
+                    q_reg[r] = (d < hs)
+                                   ? static_cast<float>(
+                                         q_ptr[q_base +
+                                               static_cast<int64_t>(d) * q_stride2])
+                                   : 0.0f;
+                    acc_reg[r] = 0.0f;
+                }
+
+                float m_local = -std::numeric_limits<float>::infinity();
+                float l_local = 0.0f;
+
+                const int32_t* bt_row =
+                    block_table_ptr + static_cast<int64_t>(seq_idx) * bt_stride;
+
+                // Split context tokens across the kNumSg subgroups in the WG.
+                for (int tok = start_tok + sg_id; tok < seq_len; tok += kNumSg) {
+                    const int blk_idx = tok / blk_sz;
+                    if (blk_idx >= max_blks) {
+                        continue;
+                    }
+                    const int blk_off = tok - blk_idx * blk_sz;
+                    const int32_t phys_blk = bt_row[blk_idx];
+                    if (phys_blk < 0) {
+                        continue;
+                    }
+
+                    const int64_t k_base =
+                        static_cast<int64_t>(phys_blk) * k_stride0 +
+                        static_cast<int64_t>(blk_off) * k_stride1 +
+                        static_cast<int64_t>(kv_head_idx) * k_stride2;
+                    const int64_t v_base =
+                        static_cast<int64_t>(phys_blk) * v_stride0 +
+                        static_cast<int64_t>(blk_off) * v_stride1 +
+                        static_cast<int64_t>(kv_head_idx) * v_stride2;
+
+                    float psum = 0.0f;
+                    for (int r = 0; r < num_iters_r; ++r) {
+                        const int d = lane + r * kSgSize;
+                        if (d < hs) {
+                            const float kv = static_cast<float>(
+                                k_ptr[k_base + static_cast<int64_t>(d) * k_stride3]);
+                            psum += q_reg[r] * kv;
+                        }
+                    }
+
+                    float qk =
+                        sycl::reduce_over_group(sg, psum, sycl::plus<float>()) *
+                        scale_f;
+                    if (softcap_f > 0.0f) {
+                        qk = softcap_f * sycl::tanh(qk / softcap_f);
+                    }
+
+                    const float m_prev = m_local;
+                    m_local = sycl::fmax(m_local, qk);
+                    const float rescale =
+                        (m_prev == -std::numeric_limits<float>::infinity())
+                            ? 0.0f
+                            : sycl::exp(m_prev - m_local);
+                    const float weight = sycl::exp(qk - m_local);
+                    l_local = l_local * rescale + weight;
+
+                    for (int r = 0; r < num_iters_r; ++r) {
+                        const int d = lane + r * kSgSize;
+                        if (d < hs) {
+                            const float vv = static_cast<float>(
+                                v_ptr[v_base + static_cast<int64_t>(d) * v_stride3]);
+                            acc_reg[r] = acc_reg[r] * rescale + weight * vv;
+                        }
+                    }
+                }
+
+                if (lane == 0) {
+                    slm_m[sg_id] = m_local;
+                    slm_l[sg_id] = l_local;
+                }
+                for (int r = 0; r < num_iters_r; ++r) {
+                    const int d = lane + r * kSgSize;
+                    if (d < hs) {
+                        slm_acc[sg_id * hs + d] = acc_reg[r];
+                    }
+                }
+
+                sycl::group_barrier(item.get_group());
+
+                // Finalize log-sum-exp merge in subgroup 0 and write output.
+                if (sg_id == 0) {
+                    float g_m = -std::numeric_limits<float>::infinity();
+                    for (int s = 0; s < kNumSg; ++s) {
+                        g_m = sycl::fmax(g_m, slm_m[s]);
+                    }
+
+                    float g_l = 0.0f;
+                    if (g_m > -std::numeric_limits<float>::infinity()) {
+                        for (int s = 0; s < kNumSg; ++s) {
+                            const float l_s = slm_l[s];
+                            if (l_s > 0.0f) {
+                                g_l += l_s * sycl::exp(slm_m[s] - g_m);
+                            }
+                        }
+                    }
+
+                    const int64_t out_base =
+                        static_cast<int64_t>(seq_idx) * out_stride0 +
+                        static_cast<int64_t>(q_head_idx) * out_stride1;
+
+                    for (int r = 0; r < num_iters_r; ++r) {
+                        const int d = lane + r * kSgSize;
+                        if (d < hs) {
+                            float out_val = 0.0f;
+                            if (g_l > 0.0f) {
+                                for (int s = 0; s < kNumSg; ++s) {
+                                    if (slm_l[s] > 0.0f) {
+                                        const float w_s =
+                                            sycl::exp(slm_m[s] - g_m);
+                                        out_val += slm_acc[s * hs + d] * w_s;
+                                    }
+                                }
+                                out_val /= g_l;
+                            }
+                            o_ptr[out_base +
+                                  static_cast<int64_t>(d) * out_stride2] =
+                                static_cast<fp16>(out_val);
+                        }
+                    }
+                }
+            });
+    });
+}
+
+}  // namespace vllm_a7x0

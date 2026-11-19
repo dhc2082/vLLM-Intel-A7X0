@@ -16,10 +16,120 @@ _ROUTING_REGISTERED = False
 
 def has_native_a7x0_kernels() -> bool:
     """Return True if the compiled _a7x0_C SYCL/ESIMD extension is loaded."""
-    return hasattr(torch.ops, "_a7x0_C") and (
-        hasattr(torch.ops._a7x0_C, "esimd_gemv_w4a16")
-        or hasattr(torch.ops._a7x0_C, "esimd_gemv_fp16")
+    return hasattr(torch.ops, "_a7x0_C") and any(
+        hasattr(torch.ops._a7x0_C, op_name)
+        for op_name in (
+            "esimd_gemv_w4a16",
+            "esimd_gemv_fp16",
+            "esimd_fused_add_rmsnorm",
+            "paged_attn_decode",
+        )
     )
+
+
+def select_rmsnorm_backend(
+    num_tokens: int,
+    hidden_size: int,
+    *,
+    is_fp16: bool = True,
+    is_contiguous: bool = True,
+    has_variance_override: bool = False,
+) -> str:
+    """Choose RMSNorm / FusedAddRMSNorm backend on Arc A7X0.
+
+    Decode calls with small token counts (`1 <= num_tokens <= 8`) on contiguous
+    FP16 tensors (`hidden_size >= 16`) avoid PyTorch/Triton launch overhead by
+    routing to `_a7x0_C.esimd_fused_add_rmsnorm` / `_a7x0_C.esimd_rmsnorm`.
+    """
+    use_esimd = os.environ.get("VLLM_A7X0_ESIMD_RMSNORM", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if (
+        use_esimd
+        and is_fp16
+        and is_contiguous
+        and not has_variance_override
+        and 1 <= num_tokens <= 8
+        and hidden_size >= 16
+        and hasattr(torch.ops, "_a7x0_C")
+        and hasattr(torch.ops._a7x0_C, "esimd_fused_add_rmsnorm")
+        and hasattr(torch.ops._a7x0_C, "esimd_rmsnorm")
+    ):
+        return "a7x0_esimd_rmsnorm"
+    return "native_rmsnorm"
+
+
+def a7x0_fused_add_rms_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Execute fused `residual += hidden_states; rmsnorm(residual)` on A7X0."""
+    hidden_size = int(hidden_states.shape[-1])
+    num_tokens = int(hidden_states.numel()) // hidden_size if hidden_size > 0 else 0
+    is_fp16 = (
+        hidden_states.dtype == torch.float16 and residual.dtype == torch.float16
+    )
+    is_contig = hidden_states.is_contiguous() and residual.is_contiguous()
+
+    if (
+        select_rmsnorm_backend(
+            num_tokens,
+            hidden_size,
+            is_fp16=is_fp16,
+            is_contiguous=is_contig,
+        )
+        == "a7x0_esimd_rmsnorm"
+    ):
+        torch.ops._a7x0_C.esimd_fused_add_rmsnorm(
+            hidden_states,
+            residual,
+            weight,
+            float(eps),
+        )
+        return hidden_states, residual
+
+    # Pure PyTorch FP32 fallback (matches vLLM native accumulation semantics)
+    residual_out = residual + hidden_states
+    residual.copy_(residual_out)
+    x_fp32 = residual.float()
+    inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    normed = (x_fp32 * inv_rms).to(hidden_states.dtype)
+    if weight is not None:
+        normed = normed * weight
+    return normed, residual
+
+
+def a7x0_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Execute standalone RMSNorm on A7X0."""
+    hidden_size = int(x.shape[-1])
+    num_tokens = int(x.numel()) // hidden_size if hidden_size > 0 else 0
+    if (
+        select_rmsnorm_backend(
+            num_tokens,
+            hidden_size,
+            is_fp16=(x.dtype == torch.float16),
+            is_contiguous=x.is_contiguous(),
+        )
+        == "a7x0_esimd_rmsnorm"
+    ):
+        output = torch.empty_like(x)
+        return torch.ops._a7x0_C.esimd_rmsnorm(x, weight, output, float(eps))
+
+    x_fp32 = x.float()
+    inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    normed = (x_fp32 * inv_rms).to(x.dtype)
+    if weight is not None:
+        normed = normed * weight
+    return normed
 
 
 def select_w4a16_kernel_backend(
@@ -132,6 +242,67 @@ def install_runtime_dispatch_fallbacks() -> None:
         logger.debug("Skipping runtime WNA16 linear hook: %s", exc)
 
 
+def register_rmsnorm_oot_override() -> bool:
+    """Register OOT RMSNorm override routing small-M decode FP16 ops to ESIMD."""
+    try:
+        from vllm import envs as vllm_envs
+        from vllm.model_executor.custom_op import CustomOp, op_registry_oot
+        from vllm.model_executor.layers.layernorm import RMSNorm
+    except Exception as exc:  # pragma: no cover - defensive import guard
+        logger.debug("Skipping RMSNorm OOT registration: %s", exc)
+        return False
+
+    reg_name = "rms_norm"
+    if reg_name in op_registry_oot:
+        return True
+
+    @CustomOp.register_oot(name=reg_name)
+    class RMSNormA7X0(RMSNorm):
+        """Dispatch small-M FP16 RMSNorm/FusedAddRMSNorm to native ESIMD kernels."""
+
+        def forward_xpu(
+            self,
+            x: torch.Tensor,
+            residual: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            if getattr(vllm_envs, "VLLM_BATCH_INVARIANT", False):
+                return super().forward_xpu(x, residual)
+
+            hidden_size = int(x.shape[-1])
+            num_tokens = int(x.numel()) // hidden_size if hidden_size > 0 else 0
+            has_var_override = (
+                getattr(self, "variance_size_override", None) is not None
+            )
+            is_fp16 = x.dtype == torch.float16 and (
+                residual is None or residual.dtype == torch.float16
+            )
+            is_contig = x.is_contiguous() and (
+                residual is None or residual.is_contiguous()
+            )
+            if (
+                select_rmsnorm_backend(
+                    num_tokens,
+                    hidden_size,
+                    is_fp16=is_fp16,
+                    is_contiguous=is_contig,
+                    has_variance_override=has_var_override,
+                )
+                == "a7x0_esimd_rmsnorm"
+            ):
+                if residual is not None:
+                    w = self.weight.data if getattr(self, "pass_weight_add", True) else None
+                    return a7x0_fused_add_rms_norm(
+                        x, residual, w, eps=self.variance_epsilon
+                    )
+                w = self.weight.data if getattr(self, "pass_weight", True) else None
+                return a7x0_rms_norm(x, w, eps=self.variance_epsilon)
+
+            return super().forward_xpu(x, residual)
+
+    logger.info_once("Arc A7X0: registered RMSNormA7X0 OOT ESIMD decode dispatcher.")
+    return True
+
+
 def register_all_a7x0_ops() -> None:
     global _ROUTING_REGISTERED
     if _ROUTING_REGISTERED:
@@ -147,5 +318,6 @@ def register_all_a7x0_ops() -> None:
         )
 
     register_gdn_triton_override()
+    register_rmsnorm_oot_override()
     install_runtime_dispatch_fallbacks()
     _ROUTING_REGISTERED = True

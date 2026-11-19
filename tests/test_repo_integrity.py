@@ -39,6 +39,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         # Verify ALL patched vLLM Python files still parse cleanly when applied sequentially
         patched_rel_files = [
             "vllm/v1/attention/backends/triton_attn.py",
+            "vllm/v1/attention/ops/triton_unified_attention.py",
             "vllm/model_executor/layers/fused_moe/utils.py",
             "vllm/model_executor/layers/fused_moe/experts/xpu_moe.py",
             "vllm/model_executor/layers/fused_moe/oracle/unquantized.py",
@@ -73,6 +74,35 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             for rel in patched_rel_files:
                 p = tmp_root / rel
                 ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+
+    def test_dg2_sycl_kernels_free_of_banned_intrinsics(self) -> None:
+        csrc_dir = ROOT_DIR / "csrc" / "a7x0"
+        expected_kernels = [
+            "esimd_gemv_w4a16.sycl",
+            "esimd_gemv_fp16.sycl",
+            "esimd_rmsnorm_a7x0.sycl",
+            "sycl_paged_attn_a7x0.sycl",
+        ]
+        for fname in expected_kernels:
+            text = (csrc_dir / fname).read_text(encoding="utf-8")
+            self.assertNotIn("lsc_load_2d", text, msg=f"{fname} must not use 2D block I/O")
+            self.assertNotIn("lsc_store_2d", text, msg=f"{fname} must not use 2D block I/O")
+            # Strip comments before scanning for `double` compute usage (launch API accepts double)
+            non_comment = "\n".join(
+                line for line in text.splitlines() if not line.lstrip().startswith("//")
+            )
+            self.assertNotIn("sycl::vec<double", non_comment)
+            self.assertNotIn("simd<double", non_comment)
+
+        bindings = (csrc_dir / "torch_bindings.cpp").read_text(encoding="utf-8")
+        for op_name in (
+            "esimd_gemv_w4a16",
+            "esimd_gemv_fp16",
+            "esimd_fused_add_rmsnorm",
+            "esimd_rmsnorm",
+            "paged_attn_decode",
+        ):
+            self.assertIn(op_name, bindings)
 
     def test_gitignore_whitelist_rejects_unlisted_paths(self) -> None:
         res = subprocess.run(
