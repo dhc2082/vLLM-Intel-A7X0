@@ -41,6 +41,13 @@ if _build_native_enabled():
     if aot_devices:
         os.environ.setdefault("TORCH_XPU_ARCH_LIST", aot_devices)
 
+    # PyTorch SyclExtension defaults -fsycl-host-compiler to 'c++'/GCC when CXX is
+    # unset, which fails inside oneAPI ESIMD vector headers under GCC 13 (Issue #7).
+    if os.environ.get("CC", "").strip() in ("", "cc", "gcc"):
+        os.environ["CC"] = "icx"
+    if os.environ.get("CXX", "").strip() in ("", "c++", "g++"):
+        os.environ["CXX"] = "icpx"
+
     from torch.utils.cpp_extension import BuildExtension, SyclExtension
 
     sycl_flags = [

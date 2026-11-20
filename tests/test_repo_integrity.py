@@ -99,11 +99,15 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         xk_patched_rel_files = [
             "CMakeLists.txt",
             "cmake/Modules/FindoneDNN.cmake",
+            "csrc/moe/grouped_topk.cpp",
+            "csrc/moe/topk.cpp",
+            "csrc/moe/topk_softplus_sqrt_kernels.cpp",
             "csrc/utils.h",
             "csrc/xpu/attn/attn_interface.cpp",
             "csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp",
             "csrc/xpu/grouped_gemm/moe_shared_fused_interface.cpp",
             "csrc/xpu/ops.h",
+            "csrc/xpu/sampler/topk_topp_sampler.cpp",
             "csrc/xpu/utils.cpp",
             "csrc/xpu/torch_bindings.cpp",
             "setup.py",
@@ -111,7 +115,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         xk_patches = sorted(
             (ROOT_DIR / "patches" / "vllm-xpu-kernels").glob("*.patch")
         )
-        self.assertGreaterEqual(len(xk_patches), 4)
+        self.assertGreaterEqual(len(xk_patches), 5)
         with tempfile.TemporaryDirectory() as xktmp:
             xk_root = Path(xktmp)
             for rel in xk_patched_rel_files:
@@ -149,6 +153,24 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
                 iface_txt = (xk_root / rel).read_text(encoding="utf-8")
                 self.assertIn('#include "utils.h"', iface_txt, msg=rel)
                 self.assertNotIn('#include "csrc/utils.h"', iface_txt, msg=rel)
+            # Issue #6: MoE kernels narrow routed_scaling_factor to float on device; sampler gated on XE2/XE3P
+            for moe_rel in (
+                "csrc/moe/grouped_topk.cpp",
+                "csrc/moe/topk.cpp",
+                "csrc/moe/topk_softplus_sqrt_kernels.cpp",
+            ):
+                moe_txt = (xk_root / moe_rel).read_text(encoding="utf-8")
+                self.assertIn("float routed_scaling_factor;", moe_txt, msg=moe_rel)
+                self.assertNotIn("double routed_scaling_factor;", moe_txt, msg=moe_rel)
+                self.assertIn("static_cast<float>(routed_scaling_factor)", moe_txt, msg=moe_rel)
+            sampler_txt = (
+                xk_root / "csrc" / "xpu" / "sampler" / "topk_topp_sampler.cpp"
+            ).read_text(encoding="utf-8")
+            self.assertIn(
+                "#if defined(VLLM_XPU_ENABLE_XE2) || defined(VLLM_XPU_ENABLE_XE3P)",
+                sampler_txt,
+            )
+            self.assertIn("VLLM_XPU_USE_SAMPLER_KERNEL=0", sampler_txt)
             self.assertIn(
                 "is_xe_hpg_arch",
                 (xk_root / "csrc" / "xpu" / "torch_bindings.cpp").read_text(
@@ -175,6 +197,15 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             )
             self.assertNotIn("sycl::vec<double", non_comment)
             self.assertNotIn("simd<double", non_comment)
+            self.assertNotIn(
+                "[=](sycl::nd_item",
+                non_comment,
+                msg=f"{fname} must use named SYCL kernel functors (Issue #8)",
+            )
+        self.assertIn(
+            "struct SyclPagedAttnDecodeKernel",
+            (csrc_dir / "sycl_paged_attn_a7x0.sycl").read_text(encoding="utf-8"),
+        )
 
         bindings = (csrc_dir / "torch_bindings.cpp").read_text(encoding="utf-8")
         for op_name in (
@@ -187,6 +218,9 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "esimd_rotary_embedding",
         ):
             self.assertIn(op_name, bindings)
+        self.assertIn("#include <c10/core/DispatchKey.h>", bindings)
+        self.assertIn("c10::DispatchKey::XPU", bindings)
+        self.assertNotIn("torch::kXPU", bindings)
         self.assertIn("PyInit__a7x0_C", bindings)
         self.assertIn("TORCH_LIBRARY_IMPL(_a7x0_C, Meta, m)", bindings)
         self.assertIn("-> Tensor(a!)", bindings)
@@ -322,6 +356,26 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             / "0004-dg2-grouped-gemm-utils-include.patch"
         )
         self.assertTrue(xk_patch_0004.is_file())
+
+        # Issue #6: DG2 AOT avoids device FP64 in MoE and gates fused sampler kernel
+        xk_patch_0005 = (
+            ROOT_DIR
+            / "patches"
+            / "vllm-xpu-kernels"
+            / "0005-dg2-no-fp64-moe-and-sampler-gate.patch"
+        )
+        self.assertTrue(xk_patch_0005.is_file())
+        self.assertIn('VLLM_XPU_USE_SAMPLER_KERNEL="0"', dockerfile)
+
+        # Issue #7: native ESIMD SYCL host pass must select icx/icpx rather than GCC c++
+        self.assertIn("CC=icx CXX=icpx", dockerfile)
+        self.assertIn("CC=icx CXX=icpx", build_sh)
+        self.assertIn('os.environ["CXX"] = "icpx"', root_setup)
+        self.assertIn('os.environ["CC"] = "icx"', root_setup)
+        self.assertLess(
+            root_setup.index('os.environ["CXX"] = "icpx"'),
+            root_setup.index("from torch.utils.cpp_extension import"),
+        )
 
         # Issue #3: FindoneDNN.cmake + setup.py honor vendored third_party/oneDNN offline
         xk_patch_0003 = (

@@ -71,7 +71,7 @@ popd >/dev/null
 
 echo "==> Building vllm-intel-a7x0 (OOT plugin + _a7x0_C DG2 ESIMD extension)"
 pushd "$ROOT_DIR" >/dev/null
-uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps -e .
+CC=icx CXX=icpx uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps -e .
 popd >/dev/null
 
 echo "==> Verifying DG2 vllm_xpu_kernels & _a7x0_C symbols"

@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <c10/core/DispatchKey.h>
 #include <torch/library.h>
 
 #include <cstdint>
@@ -164,34 +165,34 @@ TORCH_LIBRARY(_a7x0_C, m) {
   m.def(
       "esimd_gemv_w4a16(Tensor input, Tensor weight, Tensor scale, "
       "Tensor? zero_points, Tensor(a!) output, int group_size=128) -> Tensor(a!)");
-  m.impl("esimd_gemv_w4a16", torch::kXPU, &vllm_a7x0::op_esimd_gemv_w4a16);
+  m.impl("esimd_gemv_w4a16", c10::DispatchKey::XPU, &vllm_a7x0::op_esimd_gemv_w4a16);
 
   m.def(
       "esimd_gemv_fp16(Tensor input, Tensor weight, Tensor? bias, "
       "Tensor(a!) output) -> Tensor(a!)");
-  m.impl("esimd_gemv_fp16", torch::kXPU, &vllm_a7x0::op_esimd_gemv_fp16);
+  m.impl("esimd_gemv_fp16", c10::DispatchKey::XPU, &vllm_a7x0::op_esimd_gemv_fp16);
 
   m.def(
       "esimd_fused_add_rmsnorm(Tensor(a!) hidden_states, "
       "Tensor(b!) residual, Tensor? weight, float eps=1e-6) -> Tensor(a!)");
   m.impl(
       "esimd_fused_add_rmsnorm",
-      torch::kXPU,
+      c10::DispatchKey::XPU,
       &vllm_a7x0::op_esimd_fused_add_rmsnorm);
 
   m.def(
       "esimd_rmsnorm(Tensor input, Tensor? weight, Tensor(a!) output, "
       "float eps=1e-6) -> Tensor(a!)");
-  m.impl("esimd_rmsnorm", torch::kXPU, &vllm_a7x0::op_esimd_rmsnorm);
+  m.impl("esimd_rmsnorm", c10::DispatchKey::XPU, &vllm_a7x0::op_esimd_rmsnorm);
 
   m.def(
       "paged_attn_decode(Tensor query, Tensor key_cache, Tensor value_cache, "
       "Tensor block_table, Tensor seq_lens, Tensor(a!) output, "
       "float scale, float softcap=0.0, int sliding_window=-1) -> Tensor(a!)");
-  m.impl("paged_attn_decode", torch::kXPU, &vllm_a7x0::op_paged_attn_decode);
+  m.impl("paged_attn_decode", c10::DispatchKey::XPU, &vllm_a7x0::op_paged_attn_decode);
 
   m.def("esimd_silu_and_mul(Tensor input, Tensor(a!) output) -> Tensor(a!)");
-  m.impl("esimd_silu_and_mul", torch::kXPU, &vllm_a7x0::op_esimd_silu_and_mul);
+  m.impl("esimd_silu_and_mul", c10::DispatchKey::XPU, &vllm_a7x0::op_esimd_silu_and_mul);
 
   m.def(
       "esimd_rotary_embedding(Tensor positions, Tensor(a!) query, "
@@ -199,7 +200,7 @@ TORCH_LIBRARY(_a7x0_C, m) {
       "bool is_neox_style) -> ()");
   m.impl(
       "esimd_rotary_embedding",
-      torch::kXPU,
+      c10::DispatchKey::XPU,
       &vllm_a7x0::op_esimd_rotary_embedding);
 }
 

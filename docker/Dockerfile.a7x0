@@ -37,7 +37,8 @@ ENV ONEAPI_ROOT="/opt/intel/oneapi" \
     MQA_LOGITS_KERNELS_ENABLED="OFF" \
     MHC_KERNELS_ENABLED="OFF" \
     VLLM_A7X0_BUILD_NATIVE="1" \
-    VLLM_TRITON_USE_TD="0"
+    VLLM_TRITON_USE_TD="0" \
+    VLLM_XPU_USE_SAMPLER_KERNEL="0"
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
     uv venv --python ${PYTHON_VERSION} --seed ${VIRTUAL_ENV}
@@ -59,7 +60,7 @@ RUN bash -lc 'source /opt/intel/oneapi/setvars.sh --force && \
         -r third_party/vllm/requirements/xpu.txt && \
     uv pip install --no-build-isolation --no-deps --force-reinstall ./third_party/vllm-xpu-kernels && \
     uv pip install --no-build-isolation --no-deps ./third_party/vllm && \
-    uv pip install --no-build-isolation --no-deps . && \
+    CC=icx CXX=icpx uv pip install --no-build-isolation --no-deps . && \
     python -c "import torch, vllm_xpu_kernels, vllm_intel_a7x0._a7x0_C; assert hasattr(torch.ops._xpu_C, '\''is_dg2'\'')"'
 
 ENTRYPOINT ["vllm", "serve"]
