@@ -11,7 +11,29 @@
  
  #
  # Supported/expected torch versions for XPU.
-@@ -326,8 +328,17 @@
+@@ -302,10 +304,17 @@
+   set(SYCL_DEVICE_LINK_FLAGS
+       ${SYCL_DEVICE_LINK_FLAGS} -fsycl-max-parallel-link-jobs=16
+       -flink-huge-device-code)
+-  set(SYCL_DEVICE_LINK_FLAGS
+-      ${SYCL_DEVICE_LINK_FLAGS}
+-      "-Xspirv-translator;-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
+-  )
++  if(VLLM_XPU_ENABLE_XE2 OR VLLM_XPU_ENABLE_XE3P)
++    set(SYCL_DEVICE_LINK_FLAGS
++        ${SYCL_DEVICE_LINK_FLAGS}
++        "-Xspirv-translator;-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
++    )
++  else()
++    set(SYCL_DEVICE_LINK_FLAGS
++        ${SYCL_DEVICE_LINK_FLAGS}
++        "-Xspirv-translator;-spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_subgroup_matrix_multiply_accumulate"
++    )
++  endif()
+   if(AOT_DEVICES)
+     list(APPEND SYCL_DEVICE_LINK_FLAGS -fsycl-targets=spir64_gen
+          -Xsycl-target-backend=spir64_gen)
+@@ -326,8 +335,17 @@
    message(STATUS "Final SYCL link options: ${VLLM_GPU_LINK_FLAGS}")
  endif()
  

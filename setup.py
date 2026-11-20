@@ -19,7 +19,7 @@ def _read_version() -> str:
     version_file = ROOT_DIR / "VERSION"
     if version_file.is_file():
         return version_file.read_text(encoding="utf-8").strip()
-    return "0.100.2"
+    return "0.101.0"
 
 
 def _build_native_enabled() -> bool:
@@ -31,14 +31,24 @@ ext_modules = []
 cmdclass = {}
 
 if _build_native_enabled():
+    aot_devices = (
+        os.environ.get("VLLM_A7X0_AOT_DEVICES")
+        or os.environ.get("VLLM_XPU_AOT_DEVICES")
+        or "acm-g10,acm-g11,dg2"
+    )
+    # PyTorch SyclExtension's sycl_dlink strips dg2-* from torch.xpu.get_arch_list()
+    # unless TORCH_XPU_ARCH_LIST is explicitly populated prior to BuildExtension.
+    if aot_devices:
+        os.environ.setdefault("TORCH_XPU_ARCH_LIST", aot_devices)
+
     from torch.utils.cpp_extension import BuildExtension, SyclExtension
 
-    aot_devices = os.environ.get("VLLM_A7X0_AOT_DEVICES", "acm-g10,acm-g11,dg2")
     sycl_flags = [
         "-O3",
-        "-ffast-math",
+        "-DNDEBUG",
         "-fsycl",
         "-fsycl-device-code-split=per_kernel",
+        "-DTORCH_EXTENSION_NAME=_a7x0_C",
     ]
     if aot_devices:
         sycl_flags.extend(["-fsycl-targets=spir64_gen", "-Xs", f"-device {aot_devices}"])
@@ -47,6 +57,7 @@ if _build_native_enabled():
         SyclExtension(
             name="vllm_intel_a7x0._a7x0_C",
             sources=[
+                "csrc/a7x0/arch_query.sycl",
                 "csrc/a7x0/esimd_gemv_w4a16.sycl",
                 "csrc/a7x0/esimd_gemv_fp16.sycl",
                 "csrc/a7x0/esimd_rmsnorm_a7x0.sycl",
@@ -61,10 +72,10 @@ if _build_native_enabled():
             ],
             include_dirs=[str(ROOT_DIR / "csrc" / "a7x0")],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++20"],
+                "cxx": ["-O3", "-DNDEBUG", "-std=c++20", "-DTORCH_EXTENSION_NAME=_a7x0_C"],
                 "sycl": sycl_flags,
             },
-            extra_link_args=["-Wl,-rpath,$ORIGIN/../../torch/lib"],
+            extra_link_args=["-fsycl", "-Wl,-rpath,$ORIGIN/../../torch/lib"],
         )
     )
     cmdclass["build_ext"] = BuildExtension.with_options(use_ninja=True)

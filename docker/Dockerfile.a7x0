@@ -1,27 +1,28 @@
-# Dockerfile for vLLM-Intel-A7X0 (Intel Arc A770 / A750 - ACM-G10 / DG2 / Xe-HPG)
-# Provided for user-side image building with Intel OMIX / oneAPI 2026.x + Intel GPU drivers.
+# Dockerfile for Intel Arc A770 / A750 (Alchemist DG2 / Xe-HPG) vLLM Accelerator
+# Base uses Intel OMIX / Ubuntu 24.04 with Intel GPU drivers & oneAPI 2026.x runtime.
 
-FROM ubuntu:24.04 AS a7x0-base
+ARG BASE_IMAGE=intel/deep-learning-essentials:2026.0-ubuntu24.04
+FROM ${BASE_IMAGE}
 
 ARG PYTHON_VERSION=3.12
-ARG INTEL_OMIX_VERSION=0.4.1
-ARG PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/xpu"
-ARG VLLM_EXTRA_INDEX_URL="https://wheels.vllm.ai/xpu/"
-ARG DEBIAN_FRONTEND=noninteractive
+ARG PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/xpu
+ARG VLLM_EXTRA_INDEX_URL=https://wheels.vllm.ai/xpu/
 
+SHELL ["/bin/bash", "-c"]
 WORKDIR /workspace/vLLM-Intel-A7X0
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git ccache gnupg lsb-release \
-    cmake ninja-build pkg-config numactl \
-    python3.12 python3.12-dev python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      git curl ca-certificates build-essential cmake ninja-build pkg-config ccache \
+      wget gnupg && \
+    rm -rf /var/lib/apt/lists/*
 
-# Intel GPU / OMIX (oneAPI DPC++ + Level Zero + oneCCL) repository
-RUN curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \
-        gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
-    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
-        > /etc/apt/sources.list.d/intel-gpu-noble.list && \
+# Install Intel OMIX / Level Zero development packages if using standard Ubuntu base
+RUN wget -qO - https://repositories.intel.com/gpu/intel-graphics.key | \
+    gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble unified" \
+      > /etc/apt/sources.list.d/intel-gpu-noble.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends intel-omix-dev && \
     rm -rf /var/lib/apt/lists/*
@@ -33,6 +34,8 @@ ENV ONEAPI_ROOT="/opt/intel/oneapi" \
     VLLM_TARGET_DEVICE="xpu" \
     VLLM_WORKER_MULTIPROC_METHOD="spawn" \
     VLLM_XPU_AOT_DEVICES="acm-g10,acm-g11,dg2" \
+    VLLM_A7X0_AOT_DEVICES="acm-g10,acm-g11,dg2" \
+    TORCH_XPU_ARCH_LIST="acm-g10,acm-g11,dg2" \
     VLLM_XPU_ENABLE_XE2="OFF" \
     VLLM_XPU_ENABLE_XE3P="OFF" \
     BUILD_SYCL_TLA_KERNELS="OFF" \
@@ -57,13 +60,11 @@ RUN bash -lc 'set -euo pipefail && \
     uv pip install --index-strategy unsafe-best-match \
         --extra-index-url ${PIP_EXTRA_INDEX_URL} \
         --extra-index-url ${VLLM_EXTRA_INDEX_URL} \
-        -r third_party/vllm-xpu-kernels/requirements.txt && \
-    uv pip install --no-build-isolation --no-deps ./third_party/vllm-xpu-kernels && \
-    uv pip install --index-strategy unsafe-best-match \
-        --extra-index-url ${PIP_EXTRA_INDEX_URL} \
-        --extra-index-url ${VLLM_EXTRA_INDEX_URL} \
+        -r third_party/vllm-xpu-kernels/requirements.txt \
         -r third_party/vllm/requirements/xpu.txt && \
+    uv pip install --no-build-isolation --no-deps --force-reinstall ./third_party/vllm-xpu-kernels && \
     uv pip install --no-build-isolation --no-deps ./third_party/vllm && \
-    uv pip install --no-build-isolation --no-deps .'
+    uv pip install --no-build-isolation --no-deps . && \
+    python -c "import torch, vllm_xpu_kernels, vllm_intel_a7x0._a7x0_C; assert hasattr(torch.ops._xpu_C, '\''is_dg2'\'')"'
 
 ENTRYPOINT ["vllm", "serve"]

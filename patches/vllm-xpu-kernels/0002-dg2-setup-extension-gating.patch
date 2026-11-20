@@ -1,9 +1,27 @@
 --- a/setup.py
 +++ b/setup.py
-@@ -79,6 +79,25 @@
+@@ -79,6 +79,46 @@
      """Check if a build option env var is enabled (default ON)."""
      val = os.environ.get(env_name, default).strip().upper()
      return val not in ("0", "OFF", "FALSE", "NO")
++
++
++_DG2_ONLY_TARGETS = frozenset({
++    "acm-g10",
++    "acm-g11",
++    "dg2",
++    "intel_gpu_dg2_g10",
++    "intel_gpu_dg2_g11",
++    "intel_gpu_dg2_g12",
++})
++
++
++def _is_dg2_only_aot() -> bool:
++    aot = os.environ.get("VLLM_XPU_AOT_DEVICES", "").strip().lower()
++    if not aot:
++        return False
++    tokens = [t.strip() for t in aot.replace(";", ",").split(",") if t.strip()]
++    return bool(tokens) and all(t in _DG2_ONLY_TARGETS for t in tokens)
 +
 +
 +_TLA_DEPENDENT_OPTIONS = frozenset({
@@ -17,16 +35,19 @@
 +
 +def _is_kernel_option_enabled(env_name: str, default: str = "ON") -> bool:
 +    """Match CMakeLists.txt gating when XE2 and XE3P are both disabled (e.g. DG2)."""
++    if env_name == "VLLM_XPU_ENABLE_XE3P" and _is_dg2_only_aot():
++        if env_name not in os.environ and not _is_enabled("FORCE_DG2_TLA_BUILD", default="OFF"):
++            return False
 +    if env_name in _TLA_DEPENDENT_OPTIONS:
-+        xe2_on = _is_enabled("VLLM_XPU_ENABLE_XE2")
-+        xe3p_on = _is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON")
++        xe2_on = _is_kernel_option_enabled("VLLM_XPU_ENABLE_XE2", default="ON")
++        xe3p_on = _is_kernel_option_enabled("VLLM_XPU_ENABLE_XE3P", default="ON")
 +        if not xe2_on and not xe3p_on and not _is_enabled("FORCE_DG2_TLA_BUILD", default="OFF"):
 +            return False
 +    return _is_enabled(env_name, default=default)
  
  
  class CMakeExtension(Extension):
-@@ -192,13 +211,14 @@
+@@ -192,18 +232,19 @@
              "MOE_KERNELS_ENABLED",
              "GDN_KERNELS_ENABLED",
              "MQA_LOGITS_KERNELS_ENABLED",
@@ -38,20 +59,55 @@
          for opt in _kernel_options:
              cmake_args.append('-D{}={}'.format(
 -                opt, "ON" if _is_enabled(opt) else "OFF"))
+-
+-        # XE3 (CRI/Xe3p) kernels are enabled by default, like XE2. Forward the
+-        # toggle so users can still disable them explicitly.
 +                opt, "ON" if _is_kernel_option_enabled(opt) else "OFF"))
++
++        # XE3 (CRI/Xe3p) kernels are enabled by default, like XE2. Auto-disable
++        # when AOT targets only DG2/ACM unless FORCE_DG2_TLA_BUILD=1 or explicitly set.
+         cmake_args.append('-DVLLM_XPU_ENABLE_XE3P={}'.format(
+-            "ON" if _is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON")
++            "ON" if _is_kernel_option_enabled("VLLM_XPU_ENABLE_XE3P", default="ON")
+             else "OFF"))
  
-         # XE3 (CRI/Xe3p) kernels are enabled by default, like XE2. Forward the
-         # toggle so users can still disable them explicitly.
-@@ -554,7 +574,7 @@
+         # Forward paged decode kernel config if set via environment variable.
+@@ -554,40 +595,40 @@
  # Only include libraries whose cmake targets will actually be built, based on
  # the architecture and TLA kernel options.
  additional_libraries = {}
 -if _is_enabled("BUILD_SYCL_TLA_KERNELS"):
+-    if _is_enabled("VLLM_XPU_ENABLE_XE2"):
+-        if _is_enabled("FA2_KERNELS_ENABLED"):
 +if _is_kernel_option_enabled("BUILD_SYCL_TLA_KERNELS"):
-     if _is_enabled("VLLM_XPU_ENABLE_XE2"):
-         if _is_enabled("FA2_KERNELS_ENABLED"):
++    if _is_kernel_option_enabled("VLLM_XPU_ENABLE_XE2"):
++        if _is_kernel_option_enabled("FA2_KERNELS_ENABLED"):
              additional_libraries["attn_kernels_xe_2"] = "/csrc/xpu/attn/xe_2"
-@@ -579,15 +599,15 @@
+-        if _is_enabled("GDN_KERNELS_ENABLED"):
++        if _is_kernel_option_enabled("GDN_KERNELS_ENABLED"):
+             additional_libraries["gdn_attn_kernels_xe_2"] = (
+                 "/csrc/xpu/gdn_attn/xe_2")
+-        if _is_enabled("MQA_LOGITS_KERNELS_ENABLED"):
++        if _is_kernel_option_enabled("MQA_LOGITS_KERNELS_ENABLED"):
+             additional_libraries["mqa_logits_kernels_xe_2"] = (
+                 "/csrc/xpu/mqa_logits/xe_2")
+-        if _is_enabled("MHC_KERNELS_ENABLED"):
++        if _is_kernel_option_enabled("MHC_KERNELS_ENABLED"):
+             additional_libraries["mhc_kernels_xe_2"] = (
+                 "/csrc/xpu/mhc/xe_2")
+-        if _is_enabled("MOE_KERNELS_ENABLED"):
++        if _is_kernel_option_enabled("MOE_KERNELS_ENABLED"):
+             additional_libraries["grouped_gemm_xe_2"] = (
+                 "/csrc/xpu/grouped_gemm/xe_2")
+     # The XE3 quant_asm components are intentionally not wired here.
+-    if _is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON"):
+-        if _is_enabled("FA2_KERNELS_ENABLED"):
++    if _is_kernel_option_enabled("VLLM_XPU_ENABLE_XE3P", default="ON"):
++        if _is_kernel_option_enabled("FA2_KERNELS_ENABLED"):
+             additional_libraries["attn_kernels_xe_3"] = "/csrc/xpu/attn/xe_3"
+-        if _is_enabled("MOE_KERNELS_ENABLED"):
++        if _is_kernel_option_enabled("MOE_KERNELS_ENABLED"):
+             additional_libraries["grouped_gemm_xe_3"] = (
                  "/csrc/xpu/grouped_gemm/xe_3")
  
  if _build_custom_ops():

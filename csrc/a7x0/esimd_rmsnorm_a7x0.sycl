@@ -193,11 +193,10 @@ void dispatch_fused_add_rmsnorm_vl(
     int64_t rows,
     int64_t hidden_size,
     float eps) {
-    if (hidden_size >= 256 && (hidden_size % 256 == 0)) {
-        submit_fused_add_rmsnorm<256, HAS_WEIGHT>(
-            q, hidden, residual, weight, rows, hidden_size, eps);
-    } else if (hidden_size >= 128 && (hidden_size % 128 == 0)) {
-        submit_fused_add_rmsnorm<128, HAS_WEIGHT>(
+    // Cap fused add+norm at VL=64 to keep live h/r/added/sq vectors well below
+    // DG2's 128-GRF (4,096 B/thread) limit without scratch spilling.
+    if (hidden_size >= 64 && (hidden_size % 64 == 0)) {
+        submit_fused_add_rmsnorm<64, HAS_WEIGHT>(
             q, hidden, residual, weight, rows, hidden_size, eps);
     } else if (hidden_size >= 64) {
         submit_fused_add_rmsnorm<64, HAS_WEIGHT>(
@@ -217,10 +216,7 @@ void dispatch_rmsnorm_vl(
     int64_t rows,
     int64_t hidden_size,
     float eps) {
-    if (hidden_size >= 256 && (hidden_size % 256 == 0)) {
-        submit_rmsnorm<256, HAS_WEIGHT>(
-            q, input, weight, output, rows, hidden_size, eps);
-    } else if (hidden_size >= 128 && (hidden_size % 128 == 0)) {
+    if (hidden_size >= 128 && (hidden_size % 128 == 0)) {
         submit_rmsnorm<128, HAS_WEIGHT>(
             q, input, weight, output, rows, hidden_size, eps);
     } else if (hidden_size >= 64) {

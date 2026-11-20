@@ -1,27 +1,26 @@
 #!/usr/bin/env bash
-# User-invoked build script for Intel Arc A770 / A750 (ACM-G10 / DG2 / Xe-HPG).
-# NOTE: Per agents.md, this script is provided for the user to execute on their
-# A7X0 host with Intel oneAPI DPC++ & Intel GPU drivers installed.
-
+# Native build helper for Intel Arc A770 / A750 host (requires oneAPI + XPU PyTorch).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ONEAPI_SETVARS="${ONEAPI_SETVARS:-/opt/intel/oneapi/setvars.sh}"
-VENV_DIR="${VENV_DIR:-$ROOT_DIR/.venv}"
+VENV_DIR="${VLLM_A7X0_VENV:-$ROOT_DIR/.venv}"
 
-if [[ ! -f "$ONEAPI_SETVARS" ]]; then
-  echo "ERROR: Intel oneAPI setvars.sh not found at $ONEAPI_SETVARS" >&2
-  echo "Install Intel oneAPI Base Toolkit / OMIX before compiling." >&2
-  exit 1
+if [[ -n "${ONEAPI_ROOT:-}" && -f "$ONEAPI_ROOT/setvars.sh" ]]; then
+  # shellcheck disable=SC1091
+  set +u
+  source "$ONEAPI_ROOT/setvars.sh" --force >/dev/null 2>&1 || true
+  set -u
+elif [[ -f /opt/intel/oneapi/setvars.sh ]]; then
+  # shellcheck disable=SC1091
+  set +u
+  source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1 || true
+  set -u
 fi
 
-# shellcheck source=/dev/null
-source "$ONEAPI_SETVARS" --force
-
-# Apply A7X0 patches to vendored upstream trees
+echo "==> Applying A7X0 patches to third_party trees"
 bash "$ROOT_DIR/scripts/apply_patches.sh"
 
-# Offline sources from Monorepo third_party/
+# Force XPU backend & offline vendored sources for oneDNN / SYCL-TLA
 export VLLM_TARGET_DEVICE="xpu"
 export VLLM_WORKER_MULTIPROC_METHOD="spawn"
 export VLLM_CUTLASS_SRC_DIR="$ROOT_DIR/third_party/sycl-tla"
@@ -29,6 +28,8 @@ export FETCHCONTENT_SOURCE_DIR_ONEDNN="$ROOT_DIR/third_party/oneDNN"
 
 # Target Alchemist DG2 / ACM-G10 (Arc A770 32 Xe-cores & Arc A750 28 Xe-cores)
 export VLLM_XPU_AOT_DEVICES="${VLLM_XPU_AOT_DEVICES:-acm-g10,acm-g11,dg2}"
+export VLLM_A7X0_AOT_DEVICES="${VLLM_A7X0_AOT_DEVICES:-$VLLM_XPU_AOT_DEVICES}"
+export TORCH_XPU_ARCH_LIST="${TORCH_XPU_ARCH_LIST:-$VLLM_A7X0_AOT_DEVICES}"
 export VLLM_XPU_ENABLE_XE2="${VLLM_XPU_ENABLE_XE2:-OFF}"
 export VLLM_XPU_ENABLE_XE3P="${VLLM_XPU_ENABLE_XE3P:-OFF}"
 export BUILD_SYCL_TLA_KERNELS="${BUILD_SYCL_TLA_KERNELS:-OFF}"
@@ -44,21 +45,23 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   uv venv --python 3.12 "$VENV_DIR"
 fi
 
-echo "==> Installing PyTorch XPU & vLLM XPU dependencies"
+echo "==> Installing PyTorch XPU & vLLM XPU dependencies BEFORE local builds"
+# Note: third_party/vllm/requirements/xpu.txt pins upstream vllm_xpu_kernels==0.1.17;
+# installing it before building ./third_party/vllm-xpu-kernels ensures upstream
+# wheels never overwrite our DG2-patched kernel build.
 uv pip install --python "$VENV_DIR/bin/python" --index-strategy unsafe-best-match \
   --extra-index-url https://download.pytorch.org/whl/xpu \
   --extra-index-url https://wheels.vllm.ai/xpu/ \
-  -r "$ROOT_DIR/third_party/vllm-xpu-kernels/requirements.txt"
+  -r "$ROOT_DIR/third_party/vllm-xpu-kernels/requirements.txt" \
+  -r "$ROOT_DIR/third_party/vllm/requirements/xpu.txt"
 
 echo "==> Building patched third_party/vllm-xpu-kernels for DG2/A7X0"
 pushd "$ROOT_DIR/third_party/vllm-xpu-kernels" >/dev/null
-uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps -e .
+uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps --force-reinstall -e .
 popd >/dev/null
 
 echo "==> Building patched third_party/vllm (VLLM_TARGET_DEVICE=xpu)"
 pushd "$ROOT_DIR/third_party/vllm" >/dev/null
-uv pip install --python "$VENV_DIR/bin/python" --index-strategy unsafe-best-match \
-  -r requirements/xpu.txt
 uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps -e .
 popd >/dev/null
 
@@ -66,5 +69,8 @@ echo "==> Building vllm-intel-a7x0 (OOT plugin + _a7x0_C DG2 ESIMD extension)"
 pushd "$ROOT_DIR" >/dev/null
 uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps -e .
 popd >/dev/null
+
+echo "==> Verifying DG2 vllm_xpu_kernels & _a7x0_C symbols"
+"$VENV_DIR/bin/python" -c "import torch, vllm_xpu_kernels, vllm_intel_a7x0._a7x0_C; assert hasattr(torch.ops._xpu_C, 'is_dg2'); print('[OK] is_dg2 and _a7x0_C symbols active')"
 
 echo "Build complete. Activate via: source $VENV_DIR/bin/activate"

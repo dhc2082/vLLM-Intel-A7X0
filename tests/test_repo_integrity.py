@@ -140,6 +140,40 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "esimd_rotary_embedding",
         ):
             self.assertIn(op_name, bindings)
+        self.assertIn("PyInit__a7x0_C", bindings)
+        self.assertIn("TORCH_LIBRARY_IMPL(_a7x0_C, Meta, m)", bindings)
+        self.assertIn("-> Tensor(a!)", bindings)
+
+    def test_native_module_export_meta_and_build_order(self) -> None:
+        csrc_dir = ROOT_DIR / "csrc" / "a7x0"
+        self.assertTrue((csrc_dir / "arch_query.sycl").is_file())
+        for cpp_file in csrc_dir.glob("*.cpp"):
+            text = cpp_file.read_text(encoding="utf-8")
+            self.assertNotIn("arch_utils.h", text, msg=f"{cpp_file.name} must not include SYCL headers")
+            if cpp_file.name != "torch_bindings.cpp":
+                self.assertIn("DeviceGuard", text, msg=f"{cpp_file.name} missing DeviceGuard")
+
+        for build_file in (ROOT_DIR / "setup.py", csrc_dir / "CMakeLists.txt"):
+            btxt = build_file.read_text(encoding="utf-8")
+            self.assertNotIn("-ffast-math", btxt)
+            self.assertIn("TORCH_EXTENSION_NAME=_a7x0_C", btxt)
+            self.assertIn("arch_query.sycl", btxt)
+
+        build_sh = (ROOT_DIR / "scripts" / "build_a7x0.sh").read_text(encoding="utf-8")
+        dockerfile = (ROOT_DIR / "docker" / "Dockerfile.a7x0").read_text(encoding="utf-8")
+        for script_txt in (build_sh, dockerfile):
+            self.assertIn("TORCH_XPU_ARCH_LIST", script_txt)
+            req_pos = script_txt.index("requirements/xpu.txt")
+            xk_pos = script_txt.rindex("./third_party/vllm-xpu-kernels" if "./third_party/vllm-xpu-kernels" in script_txt else "third_party/vllm-xpu-kernels\"")
+            self.assertLess(req_pos, xk_pos, msg="requirements/xpu.txt must run BEFORE local vllm-xpu-kernels build")
+
+        fp16_sycl = (csrc_dir / "esimd_gemv_fp16.sycl").read_text(encoding="utf-8")
+        self.assertNotIn("DISPATCH_A7X0_FP16_KS(512", fp16_sycl)
+        self.assertNotIn("DISPATCH_A7X0_FP16_KS(256", fp16_sycl)
+        rms_sycl = (csrc_dir / "esimd_rmsnorm_a7x0.sycl").read_text(encoding="utf-8")
+        self.assertNotIn("<256,", rms_sycl)
+        pa_sycl = (csrc_dir / "sycl_paged_attn_a7x0.sycl").read_text(encoding="utf-8")
+        self.assertNotIn("infinity()", pa_sycl)
 
     def test_gitignore_whitelist_rejects_unlisted_paths(self) -> None:
         res = subprocess.run(

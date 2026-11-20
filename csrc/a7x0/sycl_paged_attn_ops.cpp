@@ -2,7 +2,7 @@
 // PyTorch ATen wrapper for Intel Arc A7X0 SYCL decode PagedAttention.
 
 #include <ATen/ATen.h>
-#include <torch/library.h>
+#include <c10/core/DeviceGuard.h>
 
 #include <cstdint>
 
@@ -20,6 +20,7 @@ void launch_sycl_paged_attn_decode_fp16(
     int64_t num_kv_heads,
     int64_t head_size,
     int64_t block_size,
+    int64_t num_blocks,
     int64_t max_num_blocks_per_seq,
     int64_t q_stride0,
     int64_t q_stride1,
@@ -88,6 +89,7 @@ at::Tensor op_paged_attn_decode(
     const int64_t num_seqs = query.size(0);
     const int64_t num_query_heads = query.size(1);
     const int64_t head_size = query.size(2);
+    const int64_t num_blocks = key_cache.size(0);
     const int64_t block_size = key_cache.size(1);
     const int64_t num_kv_heads = key_cache.size(2);
     const int64_t max_num_blocks_per_seq = block_table.size(1);
@@ -95,6 +97,8 @@ at::Tensor op_paged_attn_decode(
     TORCH_CHECK(
         head_size > 0 && head_size <= 256,
         "A7X0 paged_attn_decode supports 1 <= head_size <= 256");
+    TORCH_CHECK(block_size > 0, "KV cache block_size must be positive");
+    TORCH_CHECK(max_num_blocks_per_seq >= 0, "max_num_blocks_per_seq must be >= 0");
     TORCH_CHECK(
         key_cache.size(3) == head_size,
         "KV cache head_size does not match query head_size");
@@ -105,9 +109,16 @@ at::Tensor op_paged_attn_decode(
         block_table.size(0) >= num_seqs && seq_lens.size(0) >= num_seqs,
         "block_table and seq_lens first dimension must cover num_seqs");
 
-    at::Tensor bt_i32 = (block_table.scalar_type() == at::ScalarType::Int)
-                            ? block_table
-                            : block_table.to(at::ScalarType::Int);
+    if (num_seqs == 0) {
+        return output;
+    }
+
+    const at::DeviceGuard device_guard(dev);
+    at::Tensor bt_i32 =
+        (block_table.scalar_type() == at::ScalarType::Int &&
+         block_table.stride(1) == 1)
+            ? block_table
+            : block_table.to(at::ScalarType::Int).contiguous();
     at::Tensor sl_i32 =
         (seq_lens.scalar_type() == at::ScalarType::Int && seq_lens.is_contiguous())
             ? seq_lens
@@ -125,6 +136,7 @@ at::Tensor op_paged_attn_decode(
         num_kv_heads,
         head_size,
         block_size,
+        num_blocks,
         max_num_blocks_per_seq,
         query.stride(0),
         query.stride(1),

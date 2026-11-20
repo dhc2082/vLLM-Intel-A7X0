@@ -20,10 +20,10 @@
 
 #include <c10/xpu/XPUStream.h>
 
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 namespace vllm_a7x0 {
 
@@ -51,6 +51,7 @@ void launch_sycl_paged_attn_decode_fp16(
     int64_t num_kv_heads,
     int64_t head_size,
     int64_t block_size,
+    int64_t num_blocks,
     int64_t max_num_blocks_per_seq,
     int64_t q_stride0,
     int64_t q_stride1,
@@ -71,7 +72,7 @@ void launch_sycl_paged_attn_decode_fp16(
     double softcap,
     int64_t sliding_window,
     int64_t device_index) {
-    if (num_seqs <= 0 || num_query_heads <= 0 || head_size <= 0) {
+    if (num_seqs <= 0 || num_query_heads <= 0 || head_size <= 0 || block_size <= 0) {
         return;
     }
 
@@ -88,7 +89,7 @@ void launch_sycl_paged_attn_decode_fp16(
     const int hs = static_cast<int>(head_size);
     const int blk_sz = static_cast<int>(block_size);
     const int max_blks = static_cast<int>(max_num_blocks_per_seq);
-    const int bt_stride = static_cast<int>(block_table_stride0);
+    const int64_t bt_stride = block_table_stride0;
     const float scale_f = static_cast<float>(scale);
     const float softcap_f = static_cast<float>(softcap);
     const int sw = static_cast<int>(sliding_window);
@@ -138,8 +139,9 @@ void launch_sycl_paged_attn_decode_fp16(
                     acc_reg[r] = 0.0f;
                 }
 
-                float m_local = -std::numeric_limits<float>::infinity();
+                float m_local = -FLT_MAX;
                 float l_local = 0.0f;
+                bool has_tok = false;
 
                 const int32_t* bt_row =
                     block_table_ptr + static_cast<int64_t>(seq_idx) * bt_stride;
@@ -152,7 +154,7 @@ void launch_sycl_paged_attn_decode_fp16(
                     }
                     const int blk_off = tok - blk_idx * blk_sz;
                     const int32_t phys_blk = bt_row[blk_idx];
-                    if (phys_blk < 0) {
+                    if (phys_blk < 0 || static_cast<int64_t>(phys_blk) >= num_blocks) {
                         continue;
                     }
 
@@ -183,13 +185,12 @@ void launch_sycl_paged_attn_decode_fp16(
                     }
 
                     const float m_prev = m_local;
-                    m_local = sycl::fmax(m_local, qk);
+                    m_local = has_tok ? sycl::fmax(m_local, qk) : qk;
                     const float rescale =
-                        (m_prev == -std::numeric_limits<float>::infinity())
-                            ? 0.0f
-                            : sycl::exp(m_prev - m_local);
+                        (!has_tok) ? 0.0f : sycl::exp(m_prev - m_local);
                     const float weight = sycl::exp(qk - m_local);
                     l_local = l_local * rescale + weight;
+                    has_tok = true;
 
                     for (int r = 0; r < num_iters_r; ++r) {
                         const int d = lane + r * kSgSize;
@@ -216,13 +217,17 @@ void launch_sycl_paged_attn_decode_fp16(
 
                 // Finalize log-sum-exp merge in subgroup 0 and write output.
                 if (sg_id == 0) {
-                    float g_m = -std::numeric_limits<float>::infinity();
+                    float g_m = -FLT_MAX;
+                    bool any_tok = false;
                     for (int s = 0; s < kNumSg; ++s) {
-                        g_m = sycl::fmax(g_m, slm_m[s]);
+                        if (slm_l[s] > 0.0f) {
+                            g_m = any_tok ? sycl::fmax(g_m, slm_m[s]) : slm_m[s];
+                            any_tok = true;
+                        }
                     }
 
                     float g_l = 0.0f;
-                    if (g_m > -std::numeric_limits<float>::infinity()) {
+                    if (any_tok) {
                         for (int s = 0; s < kNumSg; ++s) {
                             const float l_s = slm_l[s];
                             if (l_s > 0.0f) {

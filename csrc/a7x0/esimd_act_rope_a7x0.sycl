@@ -40,14 +40,11 @@ struct EsimdSiluAndMulKernel {
         fp16* out_row = output_ptr + row * D;
         const int64_t aligned = (D / VL) * VL;
 
-        const esimd::simd<float, VL> min_clamp(-30.0f);
-        const esimd::simd<float, VL> max_clamp(30.0f);
-
         for (int64_t i = 0; i < aligned; i += VL) {
             esimd::simd<float, VL> g = esimd::block_load<fp16, VL>(gate_row + i);
             esimd::simd<float, VL> u = esimd::block_load<fp16, VL>(up_row + i);
             esimd::simd<float, VL> neg_g = esimd::min<float, VL>(
-                esimd::max<float, VL>(-g, min_clamp), max_clamp);
+                esimd::max<float, VL>(-g, -30.0f), 30.0f);
             esimd::simd<float, VL> sig = 1.0f / (1.0f + esimd::exp<float, VL>(neg_g));
             esimd::simd<float, VL> res = (g * sig) * u;
             esimd::block_store<fp16, VL>(out_row + i, esimd::simd<fp16, VL>(res));
@@ -76,6 +73,7 @@ struct EsimdRotaryEmbeddingKernel {
     int64_t num_q_heads;
     int64_t num_kv_heads;
     int64_t rotary_dim;
+    int64_t max_pos;
     int64_t q_stride0;
     int64_t q_stride1;
     int64_t k_stride0;
@@ -91,6 +89,9 @@ struct EsimdRotaryEmbeddingKernel {
 
         const int64_t half_dim = rotary_dim / 2;
         const int64_t pos = positions_ptr[tok_idx];
+        if (pos < 0 || pos >= max_pos) {
+            return;
+        }
         const fp16* cos_ptr = cos_sin_cache_ptr + pos * rotary_dim;
         const fp16* sin_ptr = cos_ptr + half_dim;
 
@@ -173,9 +174,7 @@ void launch_esimd_silu_and_mul_fp16(
         });
     };
 
-    if (hidden_d >= 128 && (hidden_d % 128 == 0)) {
-        submit_vl(std::integral_constant<int, 128>{});
-    } else if (hidden_d >= 64) {
+    if (hidden_d >= 64) {
         submit_vl(std::integral_constant<int, 64>{});
     } else {
         submit_vl(std::integral_constant<int, 16>{});
@@ -191,6 +190,7 @@ void launch_esimd_rotary_embedding_fp16(
     int64_t num_q_heads,
     int64_t num_kv_heads,
     int64_t rotary_dim,
+    int64_t max_pos,
     int64_t q_stride0,
     int64_t q_stride1,
     int64_t k_stride0,
@@ -198,7 +198,7 @@ void launch_esimd_rotary_embedding_fp16(
     bool is_neox_style,
     int64_t device_index) {
     const int64_t total_heads = num_q_heads + num_kv_heads;
-    if (num_tokens <= 0 || total_heads <= 0 || rotary_dim <= 0) {
+    if (num_tokens <= 0 || total_heads <= 0 || rotary_dim <= 0 || max_pos <= 0) {
         return;
     }
 
@@ -224,6 +224,7 @@ void launch_esimd_rotary_embedding_fp16(
                     num_q_heads,
                     num_kv_heads,
                     rotary_dim,
+                    max_pos,
                     q_stride0,
                     q_stride1,
                     k_stride0,
@@ -242,6 +243,7 @@ void launch_esimd_rotary_embedding_fp16(
                     num_q_heads,
                     num_kv_heads,
                     rotary_dim,
+                    max_pos,
                     q_stride0,
                     q_stride1,
                     k_stride0,

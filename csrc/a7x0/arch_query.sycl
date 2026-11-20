@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// Architecture & capability query helpers isolated inside a SYCL TU so host
+// .cpp wrappers do not need to include <sycl/sycl.hpp>.
+
+#include "arch_utils.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vllm_a7x0 {
+
+bool op_is_dg2_arch(int64_t device_index) {
+  return is_dg2_arch(static_cast<at::DeviceIndex>(device_index));
+}
+
+std::string op_get_device_arch_name(int64_t device_index) {
+  return get_device_arch_name(static_cast<at::DeviceIndex>(device_index));
+}
+
+std::vector<int64_t> op_get_xe_hpg_capabilities(int64_t device_index) {
+  auto dev = get_xpu_raw_device(static_cast<at::DeviceIndex>(device_index));
+  auto max_cu = static_cast<int64_t>(
+      dev.get_info<sycl::info::device::max_compute_units>());
+  auto xe_cores = max_cu / 16;
+  auto local_mem =
+      static_cast<int64_t>(dev.get_info<sycl::info::device::local_mem_size>());
+  auto max_wg = static_cast<int64_t>(
+      dev.get_info<sycl::info::device::max_work_group_size>());
+  return {max_cu, xe_cores, local_mem, max_wg};
+}
+
+}  // namespace vllm_a7x0

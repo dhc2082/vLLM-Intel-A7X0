@@ -7,16 +7,27 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Python REQUIRED COMPONENTS Development.Module)
 find_package(Torch REQUIRED)
 
+if(DEFINED ENV{VLLM_A7X0_AOT_DEVICES} AND NOT "$ENV{VLLM_A7X0_AOT_DEVICES}" STREQUAL "")
+  set(_DEFAULT_AOT_DEVICES "$ENV{VLLM_A7X0_AOT_DEVICES}")
+elseif(DEFINED ENV{VLLM_XPU_AOT_DEVICES} AND NOT "$ENV{VLLM_XPU_AOT_DEVICES}" STREQUAL "")
+  set(_DEFAULT_AOT_DEVICES "$ENV{VLLM_XPU_AOT_DEVICES}")
+else()
+  set(_DEFAULT_AOT_DEVICES "acm-g10,acm-g11,dg2")
+endif()
+
 set(VLLM_A7X0_AOT_DEVICES
-    "acm-g10,acm-g11,dg2"
+    "${_DEFAULT_AOT_DEVICES}"
     CACHE STRING "Intel Arc A7X0 AOT device targets")
 
-set(A7X0_SYCL_SOURCES
+set(A7X0_SYCL_ONLY_SOURCES
+    "arch_query.sycl"
     "esimd_gemv_w4a16.sycl"
     "esimd_gemv_fp16.sycl"
     "esimd_rmsnorm_a7x0.sycl"
     "sycl_paged_attn_a7x0.sycl"
-    "esimd_act_rope_a7x0.sycl"
+    "esimd_act_rope_a7x0.sycl")
+
+set(A7X0_HOST_CPP_SOURCES
     "esimd_int4_ops.cpp"
     "esimd_fp16_ops.cpp"
     "esimd_rmsnorm_ops.cpp"
@@ -25,27 +36,19 @@ set(A7X0_SYCL_SOURCES
     "torch_bindings.cpp")
 
 set_source_files_properties(
-    "esimd_gemv_w4a16.sycl"
-    "esimd_gemv_fp16.sycl"
-    "esimd_rmsnorm_a7x0.sycl"
-    "sycl_paged_attn_a7x0.sycl"
-    "esimd_act_rope_a7x0.sycl"
-    PROPERTIES LANGUAGE CXX)
+    ${A7X0_SYCL_ONLY_SOURCES}
+    PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "-x;c++;-fsycl;-fsycl-device-code-split=per_kernel;-fsycl-targets=spir64_gen;-Xs;-device ${VLLM_A7X0_AOT_DEVICES}")
 
-python_add_library(_a7x0_C MODULE ${A7X0_SYCL_SOURCES})
+python_add_library(_a7x0_C MODULE ${A7X0_SYCL_ONLY_SOURCES} ${A7X0_HOST_CPP_SOURCES})
 target_include_directories(_a7x0_C PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
                                            ${TORCH_INCLUDE_DIRS})
 
-target_compile_options(
-  _a7x0_C
-  PRIVATE -O3
-          -ffast-math
-          -fsycl
-          -fsycl-device-code-split=per_kernel
-          -x
-          c++)
+target_compile_definitions(_a7x0_C PRIVATE TORCH_EXTENSION_NAME=_a7x0_C)
+target_compile_options(_a7x0_C PRIVATE -O3 -DNDEBUG)
 
-target_link_libraries(_a7x0_C PRIVATE torch ${TORCH_LIBRARIES} sycl ze_loader)
+target_link_libraries(_a7x0_C PRIVATE torch ${TORCH_LIBRARIES} sycl)
 target_link_options(
   _a7x0_C PRIVATE -fsycl -fsycl-targets=spir64_gen
   "-Xsycl-target-backend=spir64_gen" "-device ${VLLM_A7X0_AOT_DEVICES}")

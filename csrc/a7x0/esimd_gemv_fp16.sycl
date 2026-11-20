@@ -1,3 +1,5 @@
+#include "arch_utils.h"
+
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
@@ -11,18 +13,18 @@ namespace vllm_a7x0 {
 
 // Compute-unit-aware VL and K_SPLIT selector for Arc A770 (512 XVE / 32 Xe)
 // and Arc A750 (448 XVE / 28 Xe, 7/8th die).
+// Capped at VL <= 128 so FP32/FP16 vector state stays safely within DG2's
+// 128-GRF hardware register file without scratch spill.
 inline void select_a7x0_fp16_vl_ks(
     uint32_t N,
     uint32_t K,
     uint32_t max_compute_units,
     int& vl,
     int& ks) {
-  vl = 256;
+  vl = 128;
   ks = 1;
   if (K < 256) {
     vl = 64;
-  } else if (K >= 2048) {
-    vl = 512;
   }
 
   const uint32_t target_wgs = max_compute_units > 0 ? max_compute_units : 448;
@@ -119,8 +121,11 @@ void launch_esimd_gemv_fp16_a7x0(
     int M,
     int N,
     int K,
-    uint32_t max_compute_units,
-    sycl::queue& q) {
+    int64_t device_index) {
+  auto dev_idx = static_cast<at::DeviceIndex>(device_index);
+  const uint32_t max_compute_units = get_max_compute_units(dev_idx);
+  auto& q = get_xpu_queue(dev_idx);
+
   auto* p_in = reinterpret_cast<const fp16*>(input_data);
   auto* p_w = reinterpret_cast<const fp16*>(weight_data);
   auto* p_b = reinterpret_cast<const fp16*>(bias_data);
@@ -158,11 +163,7 @@ void launch_esimd_gemv_fp16_a7x0(
   }
 
   if (bias_data != nullptr) {
-    if (vl == 512) {
-      DISPATCH_A7X0_FP16_KS(512, true)
-    } else if (vl == 256) {
-      DISPATCH_A7X0_FP16_KS(256, true)
-    } else if (vl == 128) {
+    if (vl == 128) {
       DISPATCH_A7X0_FP16_KS(128, true)
     } else if (vl == 64) {
       DISPATCH_A7X0_FP16_KS(64, true)
@@ -170,11 +171,7 @@ void launch_esimd_gemv_fp16_a7x0(
       DISPATCH_A7X0_FP16_KS(32, true)
     }
   } else {
-    if (vl == 512) {
-      DISPATCH_A7X0_FP16_KS(512, false)
-    } else if (vl == 256) {
-      DISPATCH_A7X0_FP16_KS(256, false)
-    } else if (vl == 128) {
+    if (vl == 128) {
       DISPATCH_A7X0_FP16_KS(128, false)
     } else if (vl == 64) {
       DISPATCH_A7X0_FP16_KS(64, false)
