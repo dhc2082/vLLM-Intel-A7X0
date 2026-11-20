@@ -585,7 +585,27 @@ class ArcA7X0Platform(XPUPlatform):
             additional_config.setdefault("gdn_prefill_backend", "triton")
 
         # Topology diagnostics & heterogeneous A770 + A750 multi-GPU check
-        topology = get_a7x0_topology_info()
+        topo_device_ids: list[int] | None = None
+        try:
+            from vllm.platforms.interface import get_assigned_physical_gpu_ids
+
+            assigned = get_assigned_physical_gpu_ids()
+            if assigned:
+                n_vis = cls.device_count()
+                mapped: list[int] = []
+                for logical_idx in range(len(assigned)):
+                    try:
+                        vis_id = cls.logical_device_id_to_visible_device_id(logical_idx)
+                    except Exception:
+                        vis_id = assigned[logical_idx]
+                    if 0 <= vis_id < n_vis and vis_id not in mapped:
+                        mapped.append(vis_id)
+                if mapped:
+                    topo_device_ids = mapped
+        except Exception:
+            topo_device_ids = None
+
+        topology = get_a7x0_topology_info(device_ids=topo_device_ids)
         for warn in topology.warnings:
             logger.warning_once("%s", warn)
 
@@ -621,19 +641,29 @@ class ArcA7X0Platform(XPUPlatform):
                 pp_size > 1
                 and not topology.is_homogeneous
                 and "VLLM_PP_LAYER_PARTITION" not in os.environ
-                and len(topology.devices) >= pp_size
+                and len(topology.devices) >= pp_size * tp_size
             ):
                 num_layers = resolve_model_num_hidden_layers(model_config)
                 if num_layers is not None and num_layers >= pp_size:
+                    stage_devs = []
+                    for stage_idx in range(pp_size):
+                        group = topology.devices[
+                            stage_idx * tp_size : (stage_idx + 1) * tp_size
+                        ]
+                        bottleneck = min(
+                            group, key=lambda d: (d.total_memory_bytes, d.xe_cores)
+                        )
+                        stage_devs.append(bottleneck)
                     partition = compute_heterogeneous_pp_partition(
                         num_layers,
-                        topology.devices[:pp_size],
+                        stage_devs,
                     )
                     os.environ["VLLM_PP_LAYER_PARTITION"] = partition
                     logger.warning_once(
-                        "Heterogeneous Arc A7X0 Pipeline Parallelism (PP=%d) detected; "
+                        "Heterogeneous Arc A7X0 Pipeline Parallelism (PP=%d, TP=%d) detected; "
                         "auto-setting VLLM_PP_LAYER_PARTITION=%s for %d layers.",
                         pp_size,
+                        tp_size,
                         partition,
                         num_layers,
                     )

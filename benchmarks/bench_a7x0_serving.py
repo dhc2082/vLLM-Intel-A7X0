@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -44,23 +45,26 @@ def build_serving_plan(
     }
     notes: list[str] = []
 
+    detected_topo = None
     resolved_profile = profile
     if profile == "auto":
         try:
             from vllm_intel_a7x0.device_detect import get_a7x0_topology_info
 
-            topo = get_a7x0_topology_info()
-            if len(topo.devices) <= 1:
+            detected_topo = get_a7x0_topology_info()
+            if len(detected_topo.devices) <= 1:
                 resolved_profile = (
                     "single-a750"
-                    if topo.min_memory_bytes and topo.min_memory_bytes <= 9 * (1024**3)
+                    if detected_topo.min_memory_bytes
+                    and detected_topo.min_memory_bytes <= 9 * (1024**3)
                     else "single-a770"
                 )
-            elif topo.is_homogeneous:
+            elif detected_topo.is_homogeneous:
                 resolved_profile = "dual-tp2"
             else:
                 resolved_profile = "mixed-pp2"
         except Exception:
+            detected_topo = None
             resolved_profile = "single-a770"
 
     cmd = [
@@ -82,65 +86,88 @@ def build_serving_plan(
     ]
 
     if resolved_profile == "single-a750":
-        cmd.extend(["--max-model-len", "4096", "--gpu-memory-utilization", "0.90"])
-        notes.append("Arc A750 (8GB / 28 Xe-cores): capped max_model_len=4096.")
+        max_len = max(4096, input_len + output_len)
+        cmd.extend(["--max-model-len", str(max_len), "--gpu-memory-utilization", "0.90"])
+        notes.append(f"Arc A750 (8GB / 28 Xe-cores): max_model_len={max_len}.")
     elif resolved_profile == "single-a770":
-        cmd.extend(["--max-model-len", "8192", "--gpu-memory-utilization", "0.92"])
-        notes.append("Arc A770 (16GB / 32 Xe-cores): single-card configuration.")
+        max_len = max(8192, input_len + output_len)
+        cmd.extend(["--max-model-len", str(max_len), "--gpu-memory-utilization", "0.92"])
+        notes.append(f"Arc A770 (16GB / 32 Xe-cores): max_model_len={max_len}.")
     elif resolved_profile == "dual-tp2":
+        tp_size = (
+            len(detected_topo.devices)
+            if detected_topo is not None and len(detected_topo.devices) >= 2
+            else 2
+        )
+        is_8g = bool(
+            detected_topo is not None
+            and detected_topo.min_memory_bytes
+            and detected_topo.min_memory_bytes <= 9 * (1024**3)
+        )
+        max_len = max(4096 if is_8g else 8192, input_len + output_len)
+        gpu_util = "0.90" if is_8g else "0.92"
         env["ZE_ENABLE_PCI_ID_ORDERING"] = "1"
         env["CCL_ATL_TRANSPORT"] = "ofi"
+        env["CCL_ZE_ENABLE"] = "1"
         cmd.extend(
             [
                 "--tensor-parallel-size",
-                "2",
+                str(tp_size),
                 "--max-model-len",
-                "8192",
+                str(max_len),
                 "--gpu-memory-utilization",
-                "0.92",
+                gpu_util,
             ]
         )
-        notes.append("Homogeneous dual A7X0 Tensor Parallel TP=2.")
+        notes.append(
+            f"Homogeneous {tp_size}x A7X0 Tensor Parallel TP={tp_size} (max_model_len={max_len})."
+        )
     elif resolved_profile == "mixed-pp2":
-        try:
-            from vllm_intel_a7x0.device_detect import A7X0DeviceInfo
-            from vllm_intel_a7x0.multi_gpu import compute_heterogeneous_pp_partition
+        from vllm_intel_a7x0.device_detect import A7X0DeviceInfo, get_a7x0_topology_info
+        from vllm_intel_a7x0.multi_gpu import compute_heterogeneous_pp_partition
 
-            sim_devs = [
+        topo_for_pp = detected_topo
+        if topo_for_pp is None:
+            try:
+                topo_for_pp = get_a7x0_topology_info()
+            except Exception:
+                topo_for_pp = None
+
+        if (
+            topo_for_pp is not None
+            and len(topo_for_pp.devices) >= 2
+            and not topo_for_pp.is_homogeneous
+        ):
+            pp_devs = list(topo_for_pp.devices)
+        else:
+            pp_devs = [
                 A7X0DeviceInfo(0, "Arc A770", "A770-16G", 32, 512, 16 * (1024**3)),
                 A7X0DeviceInfo(1, "Arc A750", "A750-8G", 28, 448, 8 * (1024**3)),
             ]
-            partition = compute_heterogeneous_pp_partition(num_hidden_layers, sim_devs)
-        except ImportError:
-            # Pure-Python fallback when PyTorch is absent (e.g. CPU CI runner)
-            avail = [16.0 - 1.5, 8.0 - 1.5]
-            tot_a = sum(avail)
-            eff = float(num_hidden_layers) + 4.0
-            d0 = max(0.0, eff * (avail[0] / tot_a) - 3.0)
-            d1 = max(0.0, eff * (avail[1] / tot_a) - 3.0)
-            rem = max(0, num_hidden_layers - 2)
-            l0 = 1 + (round(rem * (d0 / (d0 + d1))) if (d0 + d1) > 0 else rem // 2)
-            l1 = num_hidden_layers - l0
-            partition = f"{l0},{l1}"
+
+        pp_size = len(pp_devs)
+        partition = compute_heterogeneous_pp_partition(num_hidden_layers, pp_devs)
+        max_len = max(4096, input_len + output_len)
 
         env["VLLM_PP_LAYER_PARTITION"] = partition
         env["ZE_ENABLE_PCI_ID_ORDERING"] = "1"
         env["CCL_ATL_TRANSPORT"] = "ofi"
+        env["CCL_ZE_ENABLE"] = "1"
         env["CCL_ZE_IPC_EXCHANGE"] = "sockets"
         cmd.extend(
             [
                 "--pipeline-parallel-size",
-                "2",
+                str(pp_size),
                 "--tensor-parallel-size",
                 "1",
                 "--max-model-len",
-                "4096",
+                str(max_len),
                 "--gpu-memory-utilization",
                 "0.90",
             ]
         )
         notes.append(
-            f"Mixed A770 (16GB) + A750 (8GB) PP=2 with VLLM_PP_LAYER_PARTITION={partition}."
+            f"Mixed A7X0 PP={pp_size} with VLLM_PP_LAYER_PARTITION={partition} (max_model_len={max_len})."
         )
     else:
         raise ValueError(f"Unknown serving profile: {resolved_profile}")
@@ -184,11 +211,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(asdict(plan), indent=2))
         else:
-            env_prefix = " ".join(f"{k}={v}" for k, v in plan.env.items())
+            env_prefix = " ".join(
+                f"{k}={shlex.quote(v)}" for k, v in plan.env.items()
+            )
+            cmd_str = " ".join(shlex.quote(arg) for arg in plan.command)
             print(f"# Profile: {plan.profile}")
             for n in plan.notes:
                 print(f"# Note   : {n}")
-            print(f"{env_prefix} {' '.join(plan.command)}")
+            print(f"{env_prefix} {cmd_str}")
         return 0
 
     merged_env = os.environ.copy()

@@ -95,24 +95,44 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
                 p = tmp_root / rel
                 ast.parse(p.read_text(encoding="utf-8"), filename=rel)
 
-        # Verify patched vllm-xpu-kernels/setup.py also parses cleanly and gates FA2 on DG2
-        xk_setup_patch = ROOT_DIR / "patches" / "vllm-xpu-kernels" / "0002-dg2-setup-extension-gating.patch"
-        self.assertTrue(xk_setup_patch.is_file())
+        # Verify ALL patches under patches/vllm-xpu-kernels apply cumulatively in order
+        xk_patched_rel_files = [
+            "CMakeLists.txt",
+            "csrc/utils.h",
+            "csrc/xpu/ops.h",
+            "csrc/xpu/utils.cpp",
+            "csrc/xpu/torch_bindings.cpp",
+            "setup.py",
+        ]
+        xk_patches = sorted(
+            (ROOT_DIR / "patches" / "vllm-xpu-kernels").glob("*.patch")
+        )
+        self.assertGreaterEqual(len(xk_patches), 2)
         with tempfile.TemporaryDirectory() as xktmp:
             xk_root = Path(xktmp)
-            shutil.copy2(
-                ROOT_DIR / "third_party" / "vllm-xpu-kernels" / "setup.py",
-                xk_root / "setup.py",
-            )
-            xk_apply = subprocess.run(
-                ["patch", "-d", str(xk_root), "-p1", "--forward"],
-                input=xk_setup_patch.read_text(encoding="utf-8"),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(xk_apply.returncode, 0, msg=xk_apply.stdout + xk_apply.stderr)
-            ast.parse((xk_root / "setup.py").read_text(encoding="utf-8"), filename="setup.py")
+            for rel in xk_patched_rel_files:
+                dst = xk_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT_DIR / "third_party" / "vllm-xpu-kernels" / rel, dst)
+
+            for xk_patch in xk_patches:
+                xk_apply = subprocess.run(
+                    ["patch", "-d", str(xk_root), "-p1", "--forward"],
+                    input=xk_patch.read_text(encoding="utf-8"),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    xk_apply.returncode,
+                    0,
+                    msg=f"{xk_patch.name}: {xk_apply.stdout}\n{xk_apply.stderr}",
+                )
+
+            setup_src = (xk_root / "setup.py").read_text(encoding="utf-8")
+            ast.parse(setup_src, filename="setup.py")
+            self.assertIn("_is_dg2_only_aot", setup_src)
+            self.assertIn("is_xe_hpg_arch", (xk_root / "csrc" / "xpu" / "torch_bindings.cpp").read_text(encoding="utf-8"))
 
     def test_dg2_sycl_kernels_free_of_banned_intrinsics(self) -> None:
         csrc_dir = ROOT_DIR / "csrc" / "a7x0"

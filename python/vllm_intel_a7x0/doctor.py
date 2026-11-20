@@ -40,14 +40,18 @@ def build_recommended_serve_args(
         else:
             args.extend(["--max-model-len", "8192", "--gpu-memory-utilization", "0.92"])
     elif topology.is_homogeneous:
+        if topology.min_memory_bytes and topology.min_memory_bytes <= 9 * (1024**3):
+            max_len, gpu_util = "4096", "0.90"
+        else:
+            max_len, gpu_util = "8192", "0.92"
         args.extend(
             [
                 "--tensor-parallel-size",
                 str(n_devs),
                 "--max-model-len",
-                "8192",
+                max_len,
                 "--gpu-memory-utilization",
-                "0.92",
+                gpu_util,
             ]
         )
     else:
@@ -122,6 +126,9 @@ def diagnose_a7x0_environment(sysfs_root: str = "/sys") -> dict[str, Any]:
             "VLLM_XPU_USE_SAMPLER_KERNEL": os.environ.get(
                 "VLLM_XPU_USE_SAMPLER_KERNEL", "<auto->0>"
             ),
+            "VLLM_XPU_FORCE_N_CONTIG_WEIGHT": os.environ.get(
+                "VLLM_XPU_FORCE_N_CONTIG_WEIGHT", "<auto->0>"
+            ),
             "VLLM_A7X0_ENABLE_XPU_GRAPH": os.environ.get(
                 "VLLM_A7X0_ENABLE_XPU_GRAPH", "<auto->0>"
             ),
@@ -189,8 +196,12 @@ def format_doctor_report(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        import sys
+
+        argv = sys.argv[1:]
     report = diagnose_a7x0_environment()
-    if argv and "--json" in argv:
+    if "--json" in argv:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(format_doctor_report(report))

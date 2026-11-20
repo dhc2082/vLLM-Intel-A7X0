@@ -119,6 +119,11 @@ def run_live_xpu_benchmarks(
     iters: int = 50,
 ) -> tuple[str, list[KernelWorkloadResult]]:
     """Run live XPU numerical parity and timing benchmarks."""
+    if iters < 1:
+        raise ValueError(f"--iters must be >= 1, got {iters}")
+    if warmup < 0:
+        raise ValueError(f"--warmup must be >= 0, got {warmup}")
+
     import torch
     import torch.nn.functional as F
 
@@ -140,53 +145,103 @@ def run_live_xpu_benchmarks(
 
     results: list[KernelWorkloadResult] = []
 
-    # 1. FP16 GEMV parity & bandwidth
-    m, k, n = 1, 4096, 4096
-    x = torch.randn((m, k), dtype=torch.float16, device=dev) * 0.1
-    w = torch.randn((n, k), dtype=torch.float16, device=dev) * 0.1
-    out = torch.empty((m, n), dtype=torch.float16, device=dev)
-    ref = F.linear(x, w)
-    torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out)
+    # 1a. FP16 GEMV parity & bandwidth (4096x4096 and 4096x12288)
+    for m, k, n in ((1, 4096, 4096), (1, 4096, 12288)):
+        x = torch.randn((m, k), dtype=torch.float16, device=dev) * 0.1
+        w = torch.randn((n, k), dtype=torch.float16, device=dev) * 0.1
+        out = torch.empty((m, n), dtype=torch.float16, device=dev)
+        ref = F.linear(x, w)
+        torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out)
+        torch.xpu.synchronize()
+        err_fp16 = float((out - ref).abs().max().item())
+        us_fp16 = _measure_xpu_kernel(
+            lambda x=x, w=w, out=out: torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out),
+            warmup,
+            iters,
+            torch,
+        )
+        bytes_fp16 = n * k * 2 + k * 2 + n * 2
+        gbps_fp16 = bytes_fp16 / (us_fp16 * 1e3)
+        results.append(
+            KernelWorkloadResult(
+                kernel="esimd_gemv_fp16",
+                shape_desc=f"M={m},K={k},N={n}",
+                bytes_transferred=bytes_fp16,
+                theoretical_min_us=round(_theoretical_us(bytes_fp16, peak), 3),
+                measured_us=round(us_fp16, 2),
+                effective_gbps=round(gbps_fp16, 2),
+                peak_bw_pct=round(100.0 * gbps_fp16 / peak, 1),
+                max_abs_err=round(err_fp16, 6),
+                mode="live_xpu",
+            )
+        )
+
+    # 1b. W4A16 Group-128 GEMV parity & bandwidth (M=1, K=4096, N=4096, g=128)
+    wm, wk, wn, wg = 1, 4096, 4096, 128
+    n_groups = wk // wg
+    wx = torch.randn((wm, wk), dtype=torch.float16, device=dev) * 0.1
+    # Generate symmetric uint4 nibbles centered around 8 with unit-scale FP16 scales
+    q_nibbles = torch.randint(0, 16, (wn, wk), dtype=torch.int32, device=dev)
+    w_q_u8 = (q_nibbles[:, 0::2] | (q_nibbles[:, 1::2] << 4)).to(torch.uint8).contiguous()
+    w_scales = (torch.rand((wn, n_groups), dtype=torch.float16, device=dev) * 0.04) + 0.01
+    w_deq = (
+        (q_nibbles.to(torch.float16) - 8.0).reshape(wn, n_groups, wg)
+        * w_scales.unsqueeze(-1)
+    ).reshape(wn, wk)
+    w_ref = F.linear(wx, w_deq)
+    w_out = torch.empty((wm, wn), dtype=torch.float16, device=dev)
+    torch.ops._a7x0_C.esimd_gemv_w4a16(wx, w_q_u8, w_scales, None, w_out, wg)
     torch.xpu.synchronize()
-    err_fp16 = float((out - ref).abs().max().item())
-    us_fp16 = _measure_xpu_kernel(
-        lambda: torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out),
+    err_w4 = float((w_out - w_ref).abs().max().item())
+    us_w4 = _measure_xpu_kernel(
+        lambda: torch.ops._a7x0_C.esimd_gemv_w4a16(wx, w_q_u8, w_scales, None, w_out, wg),
         warmup,
         iters,
         torch,
     )
-    bytes_fp16 = n * k * 2 + k * 2 + n * 2
-    gbps_fp16 = bytes_fp16 / (us_fp16 * 1e3)
+    bytes_w4 = wn * (wk // 2) + wn * n_groups * 2 + wk * 2 + wn * 2
+    gbps_w4 = bytes_w4 / (us_w4 * 1e3)
     results.append(
         KernelWorkloadResult(
-            kernel="esimd_gemv_fp16",
-            shape_desc=f"M={m},K={k},N={n}",
-            bytes_transferred=bytes_fp16,
-            theoretical_min_us=round(_theoretical_us(bytes_fp16, peak), 3),
-            measured_us=round(us_fp16, 2),
-            effective_gbps=round(gbps_fp16, 2),
-            peak_bw_pct=round(100.0 * gbps_fp16 / peak, 1),
-            max_abs_err=round(err_fp16, 6),
+            kernel="esimd_gemv_w4a16",
+            shape_desc=f"M={wm},K={wk},N={wn},g={wg}",
+            bytes_transferred=bytes_w4,
+            theoretical_min_us=round(_theoretical_us(bytes_w4, peak), 3),
+            measured_us=round(us_w4, 2),
+            effective_gbps=round(gbps_w4, 2),
+            peak_bw_pct=round(100.0 * gbps_w4 / peak, 1),
+            max_abs_err=round(err_w4, 6),
             mode="live_xpu",
         )
     )
 
-    # 2. ESIMD Fused Add-RMSNorm parity & bandwidth
+    # 2. ESIMD Fused Add-RMSNorm parity (hs + res) & bandwidth
     rm, rk = 4, 3584
     hs = torch.randn((rm, rk), dtype=torch.float16, device=dev) * 0.2
     res = torch.randn((rm, rk), dtype=torch.float16, device=dev) * 0.2
     rw = torch.ones((rk,), dtype=torch.float16, device=dev)
-    res_ref = (res + hs).float()
-    inv_rms = torch.rsqrt(res_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-    norm_ref = (res_ref * inv_rms).to(torch.float16) * rw
+    res_added_fp32 = res.float() + hs.float()
+    res_expected = res_added_fp32.to(torch.float16)
+    inv_rms = torch.rsqrt(res_added_fp32.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    norm_ref = (res_added_fp32 * inv_rms).to(torch.float16) * rw
 
     hs_run = hs.clone()
     res_run = res.clone()
     torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_run, res_run, rw, 1e-6)
     torch.xpu.synchronize()
-    err_rms = float((hs_run - norm_ref).abs().max().item())
+    err_rms = max(
+        float((hs_run - norm_ref).abs().max().item()),
+        float((res_run - res_expected).abs().max().item()),
+    )
+    # Use cloned buffers with zero-residual timed harness so repeated iterations stay in FP16 range
+    hs_bench = hs.clone()
+    res_bench = res.clone() * 0.01
     us_rms = _measure_xpu_kernel(
-        lambda: torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_run, res_run, rw, 1e-6),
+        lambda: (
+            hs_bench.copy_(hs),
+            res_bench.copy_(res),
+            torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_bench, res_bench, rw, 1e-6),
+        ),
         warmup,
         iters,
         torch,
@@ -223,7 +278,6 @@ def run_live_xpu_benchmarks(
     v_ref = v_c.reshape(ctx_len, kvh, hs_dim).transpose(0, 1).unsqueeze(0)
     k_rep = k_ref.repeat_interleave(qh // kvh, dim=1)
     v_rep = v_ref.repeat_interleave(qh // kvh, dim=1)
-    # q_t [1, qh, hs_dim] -> [1, qh, 1, hs_dim] for SDPA parity check
     q_ref = q_t.unsqueeze(2)
     attn_ref = F.scaled_dot_product_attention(q_ref, k_rep, v_rep, scale=scale).squeeze(2)
 
@@ -284,26 +338,35 @@ def run_live_xpu_benchmarks(
         )
     )
 
-    # 5. ESIMD Rotary Embedding (NeoX) parity & bandwidth
+    # 5. ESIMD Rotary Embedding (NeoX) parity (Q & K) & bandwidth with unit-circle cos/sin
     rm_t, r_qh, r_kvh, r_d = 4, 32, 8, 128
     pos = torch.arange(rm_t, dtype=torch.long, device=dev)
     q_r = torch.randn((rm_t, r_qh, r_d), dtype=torch.float16, device=dev) * 0.2
     k_r = torch.randn((rm_t, r_kvh, r_d), dtype=torch.float16, device=dev) * 0.2
-    cs = torch.randn((64, r_d), dtype=torch.float16, device=dev) * 0.5
-    q_ref_in = q_r.clone()
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, r_d, 2, dtype=torch.float32, device=dev) / r_d))
+    freqs = torch.outer(torch.arange(64, dtype=torch.float32, device=dev), inv_freq)
+    cs = torch.cat([freqs.cos(), freqs.sin()], dim=-1).to(torch.float16).contiguous()
+
     cos_t = cs[pos, : r_d // 2].unsqueeze(1)
     sin_t = cs[pos, r_d // 2 :].unsqueeze(1)
-    q0, q1 = q_ref_in[..., : r_d // 2], q_ref_in[..., r_d // 2 :]
+    q0, q1 = q_r[..., : r_d // 2], q_r[..., r_d // 2 :]
     q_ref_out = torch.cat([q0 * cos_t - q1 * sin_t, q1 * cos_t + q0 * sin_t], dim=-1)
+    k0, k1 = k_r[..., : r_d // 2], k_r[..., r_d // 2 :]
+    k_ref_out = torch.cat([k0 * cos_t - k1 * sin_t, k1 * cos_t + k0 * sin_t], dim=-1)
 
     q_live = q_r.clone()
     k_live = k_r.clone()
     torch.ops._a7x0_C.esimd_rotary_embedding(pos, q_live, k_live, r_d, cs, True)
     torch.xpu.synchronize()
-    err_rope = float((q_live - q_ref_out).abs().max().item())
+    err_rope = max(
+        float((q_live - q_ref_out).abs().max().item()),
+        float((k_live - k_ref_out).abs().max().item()),
+    )
+    q_bench = q_r.clone()
+    k_bench = k_r.clone()
     us_rope = _measure_xpu_kernel(
         lambda: torch.ops._a7x0_C.esimd_rotary_embedding(
-            pos, q_live, k_live, r_d, cs, True
+            pos, q_bench, k_bench, r_d, cs, True
         ),
         warmup,
         iters,
@@ -366,6 +429,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--json", action="store_true", help="Emit JSON payload.")
     args = parser.parse_args(argv)
+
+    if args.iters < 1:
+        parser.error("--iters must be >= 1")
+    if args.warmup < 0:
+        parser.error("--warmup must be >= 0")
 
     if args.simulate:
         sku = args.sku

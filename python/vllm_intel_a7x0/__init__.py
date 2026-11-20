@@ -12,7 +12,7 @@ def get_version() -> str:
 
         return version("vllm-intel-a7x0")
     except Exception:
-        return "0.101.1"
+        return "0.101.2"
 
 
 __version__ = get_version()

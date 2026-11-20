@@ -32,9 +32,14 @@ if [[ "$arc_found" -eq 0 ]]; then
   echo "[WARN] No Intel Arc DG2 (0x56a0/0x56a1) PCI device detected under /sys/bus/pci/devices."
 fi
 
-# 2. Check DRM render nodes
+# 2. Check DRM render nodes and read/write permissions
 if ls /dev/dri/renderD* >/dev/null 2>&1; then
   echo "[OK] DRM render nodes: $(ls -m /dev/dri/renderD*)"
+  for rnode in /dev/dri/renderD*; do
+    if [[ ! -r "$rnode" || ! -w "$rnode" ]]; then
+      echo "[WARN] Missing rw permission on $rnode (add current user to 'render'/'video' group)."
+    fi
+  done
 else
   echo "[WARN] No /dev/dri/renderD* nodes visible."
 fi
@@ -58,12 +63,8 @@ if command -v python3 >/dev/null 2>&1; then
   if PYTHONPATH="$ROOT_DIR/python:${PYTHONPATH:-}" python3 -B -c "import vllm_intel_a7x0.multi_gpu as mg; rep=mg.probe_pcie_rebar_and_driver(); print('[INFO] PCIe/ReBAR probes:', len(rep.devices), 'rebar_ok=', rep.all_rebar_enabled); [print('  [WARN]', w) for w in rep.warnings]" 2>/dev/null; then
     true
   fi
-  if python3 -B -c "import torch" >/dev/null 2>&1; then
-    echo "[OK] PyTorch detected; running vllm_intel_a7x0.doctor:"
-    PYTHONPATH="$ROOT_DIR/python:${PYTHONPATH:-}" python3 -B -m vllm_intel_a7x0.doctor || true
-  else
-    echo "[INFO] PyTorch not installed in system python3 (run inside your vLLM XPU venv for full doctor output)."
-  fi
+  echo "[OK] Running vllm_intel_a7x0.doctor:"
+  PYTHONPATH="$ROOT_DIR/python:${PYTHONPATH:-}" python3 -B -m vllm_intel_a7x0.doctor || true
 fi
 
 echo "=== Host check finished ==="

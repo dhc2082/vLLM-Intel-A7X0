@@ -52,16 +52,20 @@ def _read_sysfs_text(path: Path) -> str | None:
         return None
 
 
+_IORESOURCE_MEM = 0x00000200
+_IORESOURCE_PREFETCH = 0x00002000
+
+
 def _parse_pci_lmem_bar_bytes(resource_text: str | None) -> int:
-    """Parse Linux PCI sysfs `resource` to find VRAM BAR aperture size."""
+    """Parse Linux PCI sysfs `resource` to find discrete GPU VRAM BAR aperture size."""
     if not resource_text:
         return 0
     lines = resource_text.splitlines()
-    # On Intel Arc discrete GPUs BAR2 (index 2) is LMEM aperture; fall back to
-    # largest memory BAR if layout differs.
+    # Discrete Intel Arc GPUs expose LMEM as a prefetchable memory BAR (usually BAR2).
     candidate_indices = [2, *range(min(6, len(lines)))]
     seen: set[int] = set()
-    best_size = 0
+    best_prefetch_size = 0
+    best_mem_size = 0
     for idx in candidate_indices:
         if idx in seen or idx >= len(lines):
             continue
@@ -75,14 +79,19 @@ def _parse_pci_lmem_bar_bytes(resource_text: str | None) -> int:
             flags = int(parts[2], 16)
         except ValueError:
             continue
-        # IORESOURCE_MEM = 0x00000200
-        if (flags & 0x200) and end > start:
-            size = end - start + 1
+        if end <= start:
+            continue
+        size = end - start + 1
+        is_mem = bool(flags & _IORESOURCE_MEM)
+        is_prefetch = bool(flags & _IORESOURCE_PREFETCH)
+        if is_mem and is_prefetch:
             if idx == 2 and size >= 64 * 1024 * 1024:
                 return size
-            if size > best_size:
-                best_size = size
-    return best_size
+            if size > best_prefetch_size:
+                best_prefetch_size = size
+        elif is_mem and size > best_mem_size:
+            best_mem_size = size
+    return best_prefetch_size if best_prefetch_size > 0 else best_mem_size
 
 
 def _read_driver_name(dev_dir: Path) -> str:
@@ -97,13 +106,46 @@ def _read_driver_name(dev_dir: Path) -> str:
     return "unknown"
 
 
+def _filter_pci_devices_by_affinity_mask(
+    devices: list[PCIeDeviceHealth],
+) -> list[PCIeDeviceHealth]:
+    mask_raw = os.environ.get("ZE_AFFINITY_MASK", "").strip()
+    if not mask_raw or mask_raw.lower() in ("all", "-1"):
+        return devices
+    tokens = [tok.strip() for tok in mask_raw.split(",") if tok.strip()]
+    if not tokens:
+        return devices
+
+    if any(":" in tok for tok in tokens):
+        wanted_bdfs = {tok.lower().split(".", 2)[:2] if tok.count(":") > 2 else tok.lower() for tok in tokens}
+        # Exact BDF strings (e.g. 0000:03:00.0)
+        wanted_lower = {tok.lower() for tok in tokens}
+        matched = [d for d in devices if d.pci_bdf.lower() in wanted_lower]
+        return matched if matched else devices
+
+    indices: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        root_tok = tok.split(".", 1)[0]
+        try:
+            idx = int(root_tok)
+        except ValueError:
+            return devices
+        if 0 <= idx < len(devices) and idx not in seen:
+            seen.add(idx)
+            indices.append(idx)
+    if indices:
+        return [devices[i] for i in indices]
+    return devices
+
+
 def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
     """Inspect Linux PCI sysfs for Arc A7X0 KMD (`xe`/`i915`) and ReBAR status."""
     pci_root = Path(sysfs_root) / "bus" / "pci" / "devices"
     if not pci_root.is_dir():
         return PCIeReBARReport()
 
-    found: list[PCIeDeviceHealth] = []
+    all_found: list[PCIeDeviceHealth] = []
     for entry in sorted(pci_root.iterdir(), key=lambda p: p.name):
         vendor = (_read_sysfs_text(entry / "vendor") or "").lower()
         dev_id = (_read_sysfs_text(entry / "device") or "").lower()
@@ -115,7 +157,7 @@ def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
         driver = _read_driver_name(entry)
         speed = _read_sysfs_text(entry / "current_link_speed") or "unknown"
         width = _read_sysfs_text(entry / "current_link_width") or "unknown"
-        found.append(
+        all_found.append(
             PCIeDeviceHealth(
                 pci_bdf=entry.name,
                 device_id=dev_id,
@@ -127,6 +169,8 @@ def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
                 link_width=width,
             )
         )
+
+    found = _filter_pci_devices_by_affinity_mask(all_found)
 
     warnings: list[str] = []
     all_rebar_ok = all(d.rebar_enabled for d in found) if found else True
@@ -197,10 +241,18 @@ def compute_heterogeneous_pp_partition(
         )
 
     vram_gib = [max(1.0, d.total_memory_bytes / (1024**3)) for d in devices]
-    # Homogeneous VRAM cards get exact even split.
+    # Homogeneous VRAM cards get even split; when pp_size > 2 assign remainder
+    # to middle stages first so first/last stages keep embedding/lm_head headroom.
     if max(vram_gib) - min(vram_gib) <= 0.5:
         base, rem = divmod(num_hidden_layers, pp_size)
-        counts = [base + (1 if i < rem else 0) for i in range(pp_size)]
+        counts = [base] * pp_size
+        if rem > 0:
+            if pp_size > 2:
+                order = list(range(1, pp_size - 1)) + [0, pp_size - 1]
+            else:
+                order = list(range(pp_size))
+            for idx in order[:rem]:
+                counts[idx] += 1
         return ",".join(str(c) for c in counts)
 
     avail = [max(0.5, g - kv_system_headroom_gib) for g in vram_gib]
@@ -238,7 +290,11 @@ def compute_heterogeneous_pp_partition(
         if leftover > 0:
             order = sorted(
                 range(pp_size),
-                key=lambda i: (exact[i] - floors[i], avail[i]),
+                key=lambda i: (
+                    exact[i] - floors[i],
+                    avail[i],
+                    1 if (pp_size > 2 and 0 < i < pp_size - 1) else 0,
+                ),
                 reverse=True,
             )
             for idx in order[:leftover]:
@@ -283,9 +339,17 @@ def configure_oneccl_for_a7x0(
 
 
 def resolve_model_num_hidden_layers(model_config: Any) -> int | None:
-    """Best-effort extraction of `num_hidden_layers` from vLLM ModelConfig."""
+    """Best-effort extraction of total `num_hidden_layers` from vLLM ModelConfig."""
     if model_config is None:
         return None
+    total_fn = getattr(model_config, "get_total_num_hidden_layers", None)
+    if callable(total_fn):
+        try:
+            val = total_fn()
+            if isinstance(val, int) and val > 0:
+                return val
+        except Exception:
+            pass
     hf_cfg = getattr(model_config, "hf_config", None)
     text_cfg = getattr(model_config, "hf_text_config", None)
     for cfg in (text_cfg, hf_cfg, model_config):

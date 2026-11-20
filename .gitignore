@@ -43,6 +43,9 @@
 **/*.o
 **/*.a
 **/*.egg-info/
+**/build/
+**/.deps/
+third_party/**/_version.py
 /build/
 /dist/
 /.venv/

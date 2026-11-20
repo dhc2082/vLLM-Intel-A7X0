@@ -7,7 +7,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import json
 import os
-import subprocess
+import shlex
 import sys
 from typing import Any
 
@@ -54,6 +54,23 @@ _QUANT_BYTES_PER_PARAM: dict[str, float] = {
     "gptq": 0.58,
     "int4": 0.58,
 }
+
+_SERVE_BOOL_FLAGS = frozenset(
+    {
+        "--trust-remote-code",
+        "--enforce-eager",
+        "--enable-prefix-caching",
+        "--no-enable-prefix-caching",
+        "--disable-log-requests",
+        "--disable-log-stats",
+        "--enable-chunked-prefill",
+        "--no-enable-chunked-prefill",
+        "--disable-custom-all-reduce",
+        "--enable-lora",
+        "--enable-auto-tool-choice",
+        "--async-scheduling",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -106,6 +123,11 @@ def resolve_topology(sku_preset: str | None = None) -> A7X0TopologyInfo:
     topo = get_a7x0_topology_info()
     if topo.devices:
         return topo
+    print(
+        "[vllm-a7x0] Warning: No Arc A7X0 XPU device detected; assuming A770-16G "
+        "preset for offline estimate (pass --sku to select another preset).",
+        file=sys.stderr,
+    )
     return _topology_from_preset("A770-16G")
 
 
@@ -120,6 +142,17 @@ def plan_model_deployment(
     sku_preset: str | None = None,
 ) -> CapacityPlan:
     """Estimate weights, KV budget, max concurrency & PP partition on Arc A7X0."""
+    if params_b <= 0:
+        raise ValueError(f"params_b must be > 0, got {params_b}")
+    if layers < 1:
+        raise ValueError(f"layers must be >= 1, got {layers}")
+    if kv_heads < 1:
+        raise ValueError(f"kv_heads must be >= 1, got {kv_heads}")
+    if head_dim < 1:
+        raise ValueError(f"head_dim must be >= 1, got {head_dim}")
+    if context_len < 1:
+        raise ValueError(f"context_len must be >= 1, got {context_len}")
+
     topo = resolve_topology(sku_preset)
     q_key = quant.strip().lower()
     if q_key not in _QUANT_BYTES_PER_PARAM:
@@ -127,8 +160,13 @@ def plan_model_deployment(
             f"Unsupported quant '{quant}'. Supported: {', '.join(sorted(_QUANT_BYTES_PER_PARAM))}"
         )
 
-    weights_bytes = params_b * 1e9 * _QUANT_BYTES_PER_PARAM[q_key]
-    weights_gib = weights_bytes / (1024**3)
+    bpp = _QUANT_BYTES_PER_PARAM[q_key]
+    transformer_weights_bytes = params_b * 1e9 * bpp
+    # Vocab embedding + lm_head typically remain unquantized FP16 on W4A16/W8A16
+    embed_head_extra_gib = (
+        0.0 if bpp >= 1.99 else min(0.85, 0.04 * float(params_b) + 0.15)
+    )
+    weights_gib = (transformer_weights_bytes / (1024**3)) + embed_head_extra_gib
     # 2 (K + V) * layers * kv_heads * head_dim * 2B (FP16 KV cache on DG2)
     kv_bytes_per_token = 2 * int(layers) * int(kv_heads) * int(head_dim) * 2
 
@@ -136,9 +174,18 @@ def plan_model_deployment(
     total_vram_gib = topo.total_memory_bytes / (1024**3)
     min_vram_gib = topo.min_memory_bytes / (1024**3)
     gpu_util = 0.90 if min_vram_gib <= 9.0 else 0.92
-    # Reserve ~1.1 GiB per card for SYCL/LevelZero runtime, activations, Triton workspace
-    runtime_overhead_gib = 1.1
+    # Reserve ~1.1 GiB per card for SYCL/LevelZero runtime, activations, Triton workspace;
+    # MQA / narrow-GQA (kv_heads <= 2) permits huge KV sequences needing slightly more scratch.
+    runtime_overhead_gib = 1.25 if (kv_heads <= 2 and context_len >= 16384) else 1.1
     notes: list[str] = []
+    if embed_head_extra_gib > 0.0:
+        notes.append(
+            f"Includes ~{embed_head_extra_gib:.2f} GiB unquantized FP16 embedding/lm_head reserve."
+        )
+    if kv_heads <= 2:
+        notes.append(
+            f"Narrow-GQA / MQA layout (kv_heads={kv_heads}): high token-per-GiB KV efficiency."
+        )
     pp_partition: str | None = None
 
     if n_devs <= 1:
@@ -147,7 +194,6 @@ def plan_model_deployment(
         kv_headroom_gib = max(0.0, usable_gib - weights_gib)
     elif topo.is_homogeneous:
         par_mode = f"TP={n_devs}"
-        # Tensor Parallel shards weights across all homogeneous cards; bottlenecked per rank
         per_rank_usable = min_vram_gib * gpu_util - runtime_overhead_gib
         per_rank_weights = weights_gib / n_devs
         kv_headroom_gib = max(0.0, (per_rank_usable - per_rank_weights) * n_devs)
@@ -156,12 +202,12 @@ def plan_model_deployment(
         par_mode = f"PP={n_devs}"
         pp_partition = compute_heterogeneous_pp_partition(layers, topo)
         counts = [int(x) for x in pp_partition.split(",")]
-        # Bottlenecked by tightest stage ratio against its layer proportion
+        tx_gib = transformer_weights_bytes / (1024**3)
         kv_shares: list[float] = []
         for idx, dev in enumerate(topo.devices):
             dev_usable = dev.total_memory_gib * gpu_util - runtime_overhead_gib
-            dev_weight = weights_gib * (counts[idx] / float(layers))
-            # Stage holds KV cache proportional to its assigned layers
+            stage_embed = 0.5 * embed_head_extra_gib if idx in (0, n_devs - 1) else 0.0
+            dev_weight = tx_gib * (counts[idx] / float(layers)) + stage_embed
             dev_kv_free = max(0.0, dev_usable - dev_weight)
             kv_shares.append(dev_kv_free * (layers / float(counts[idx])))
         kv_headroom_gib = max(0.0, min(kv_shares))
@@ -202,6 +248,73 @@ def plan_model_deployment(
     )
 
 
+def _merge_serve_flags(
+    recommended_cmd: list[str], extra_args: list[str] | None
+) -> list[str]:
+    """Append extra_args while stripping superseded defaults so flags never duplicate."""
+    if not extra_args:
+        return list(recommended_cmd)
+
+    overridden: set[str] = set()
+    for tok in extra_args:
+        if tok.startswith("--"):
+            overridden.add(tok.split("=", 1)[0])
+
+    # Keep prefix ["vllm", "serve", model] intact, deduplicate subsequent --flag pairs
+    merged: list[str] = list(recommended_cmd[:3])
+    idx = 3
+    while idx < len(recommended_cmd):
+        tok = recommended_cmd[idx]
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in overridden:
+            if (
+                "=" not in tok
+                and idx + 1 < len(recommended_cmd)
+                and not recommended_cmd[idx + 1].startswith("-")
+            ):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        merged.append(tok)
+        idx += 1
+
+    merged.extend(extra_args)
+    return merged
+
+
+def _extract_model_and_extra_serve_args(
+    remaining: list[str],
+) -> tuple[str | None, list[str]]:
+    """Extract target HF/local model name cleanly even when flags appear before model."""
+    if not remaining:
+        return None, []
+
+    # Case 1: explicit --model / --model=...
+    for i, tok in enumerate(remaining):
+        if tok == "--model" and i + 1 < len(remaining):
+            extra = remaining[:i] + remaining[i + 2 :]
+            return remaining[i + 1], extra
+        if tok.startswith("--model="):
+            extra = remaining[:i] + remaining[i + 1 :]
+            return tok.split("=", 1)[1], extra
+
+    # Case 2: positional model after or before options
+    expect_value = False
+    for i, tok in enumerate(remaining):
+        if expect_value:
+            expect_value = False
+            continue
+        if tok.startswith("-"):
+            if "=" not in tok and tok not in _SERVE_BOOL_FLAGS:
+                expect_value = True
+            continue
+        extra = remaining[:i] + remaining[i + 1 :]
+        return tok, extra
+
+    return None, remaining
+
+
 def build_launch_spec(
     *,
     model: str,
@@ -228,15 +341,19 @@ def build_launch_spec(
 
     if n_devs > 1:
         env_updates.update(configure_oneccl_for_a7x0(n_devs, pci_health=pci_health))
-        if not topo.is_homogeneous and "VLLM_PP_LAYER_PARTITION" not in os.environ:
-            layer_count = layers if layers is not None else 32
+        # Only precompute VLLM_PP_LAYER_PARTITION when caller supplies --layers;
+        # otherwise let ArcA7X0Platform.check_and_update_config resolve true HF layers.
+        if (
+            layers is not None
+            and not topo.is_homogeneous
+            and "VLLM_PP_LAYER_PARTITION" not in os.environ
+        ):
             env_updates["VLLM_PP_LAYER_PARTITION"] = compute_heterogeneous_pp_partition(
-                layer_count, topo
+                layers, topo
             )
 
-    cmd = build_recommended_serve_args(topo, model=model)
-    if extra_args:
-        cmd.extend(extra_args)
+    recommended_cmd = build_recommended_serve_args(topo, model=model)
+    cmd = _merge_serve_flags(recommended_cmd, extra_args)
     return env_updates, cmd
 
 
@@ -259,6 +376,9 @@ def _format_plan(plan: CapacityPlan) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+
     parser = argparse.ArgumentParser(
         prog="vllm-a7x0",
         description="Intel Arc A770 / A750 Accelerator CLI for vLLM",
@@ -279,7 +399,6 @@ def main(argv: list[str] | None = None) -> int:
     plan_p.add_argument("--json", action="store_true")
 
     serve_p = sub.add_parser("serve", help="Launch `vllm serve` with safe DG2 defaults.")
-    serve_p.add_argument("model", help="HuggingFace model ID or local path.")
     serve_p.add_argument("--sku", choices=list(SKU_PRESETS.keys()), default=None)
     serve_p.add_argument("--layers", type=int, default=None, help="Hidden layers (for mixed PP auto-split).")
     serve_p.add_argument("--use-custom-attn", action="store_true")
@@ -309,24 +428,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "serve":
+        model, extra_serve_args = _extract_model_and_extra_serve_args(unknown)
+        if not model:
+            serve_p.error("the following arguments are required: model")
         env_updates, cmd = build_launch_spec(
-            model=args.model,
+            model=model,
             sku_preset=args.sku,
             layers=args.layers,
-            extra_args=unknown,
+            extra_args=extra_serve_args,
             use_custom_attn=args.use_custom_attn,
         )
         if args.dry_run:
             if args.json:
                 print(json.dumps({"env": env_updates, "command": cmd}, indent=2))
             else:
-                env_str = " ".join(f"{k}={v}" for k, v in env_updates.items())
-                print(f"{env_str} {' '.join(cmd)}")
+                env_str = " ".join(
+                    f"{k}={shlex.quote(str(v))}" for k, v in env_updates.items()
+                )
+                cmd_str = " ".join(shlex.quote(str(c)) for c in cmd)
+                print(f"{env_str} {cmd_str}")
             return 0
         merged_env = os.environ.copy()
         merged_env.update(env_updates)
-        proc = subprocess.run(cmd, env=merged_env, check=False)
-        return int(proc.returncode)
+        os.execvpe(cmd[0], cmd, merged_env)
 
     return 1
 
