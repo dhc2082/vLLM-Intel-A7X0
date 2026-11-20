@@ -67,6 +67,7 @@ flowchart TD
 - `patches/vllm/0002-a7x0-memory-allreduce-and-linear.patch`：显存统计校准、XPU `all_reduce_out_place` clone 保护及线性层调度钩子。
 - `patches/vllm/0003-a7x0-triton-grf-configs.patch`：结合 [`triton_a7x0_config.py`](file:///home/antigravity/dhc2082/vLLM-Intel-A7X0/python/vllm_intel_a7x0/triton_a7x0_config.py) 对 `triton_unified_attention.py` 施加 `num_stages=1`、`num_warps=2/4` 与按 `head_size` 收窄 `TILE_SIZE` 的 DG2 专用配置。
 - `patches/vllm/0004-a7x0-moe-grf-tuning.patch`：结合 [`moe_a7x0_config.py`](file:///home/antigravity/dhc2082/vLLM-Intel-A7X0/python/vllm_intel_a7x0/moe_a7x0_config.py) 对 `fused_moe.py` 注入 `num_stages=1`、`num_warps=4` 及紧凑块尺寸，防止 MoE Triton `OutOfResources`。
+- `patches/vllm/0005-a7x0-quant-and-moe-fp8-mxfp-guards.patch`：为 DG2 缺失硬件 FP8/MXFP4/MXFP8 的线性内核与 MoE Oracle 增加防呆回退门控——屏蔽 W8A8 FP8 / MXFP4 / MXFP8 原生硬件矩阵算子（保留 `XPUW8A16FP8LinearKernel` FP8->FP16 反量化路径，并引导 MXFP4/MXFP8 至 Emulation、FP8 MoE 至 Triton），与 [`ops_routing.py`](file:///home/antigravity/dhc2082/vLLM-Intel-A7X0/python/vllm_intel_a7x0/ops_routing.py) 中的运行时兜底协同生效。
 
 ---
 

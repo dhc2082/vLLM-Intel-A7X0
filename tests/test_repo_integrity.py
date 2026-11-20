@@ -50,10 +50,19 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "vllm/model_executor/layers/fused_moe/experts/xpu_moe.py",
             "vllm/model_executor/layers/fused_moe/oracle/unquantized.py",
             "vllm/model_executor/layers/fused_moe/oracle/int_wna16.py",
+            "vllm/model_executor/layers/fused_moe/oracle/fp8.py",
+            "vllm/model_executor/layers/fused_moe/oracle/mxfp4.py",
+            "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_mxfp4.py",
             "vllm/platforms/xpu.py",
             "vllm/distributed/parallel_state.py",
             "vllm/model_executor/layers/utils.py",
             "vllm/model_executor/kernels/linear/mixed_precision/xpu.py",
+            "vllm/model_executor/kernels/linear/scaled_mm/xpu.py",
+            "vllm/model_executor/kernels/linear/scaled_mm/pytorch.py",
+            "vllm/model_executor/kernels/linear/mxfp4/xpu.py",
+            "vllm/model_executor/kernels/linear/mxfp4/pytorch.py",
+            "vllm/model_executor/kernels/linear/mxfp8/xpu.py",
+            "vllm/model_executor/kernels/linear/mxfp8/pytorch.py",
         ]
         patch_files = sorted((ROOT_DIR / "patches" / "vllm").glob("*.patch"))
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -319,6 +319,200 @@ def install_runtime_dispatch_fallbacks() -> None:
     except Exception as exc:  # pragma: no cover
         logger.debug("Skipping runtime RoPE decode hook: %s", exc)
 
+    install_quant_and_moe_oracle_fallbacks()
+
+
+def _is_dg2_fp8_disabled() -> bool:
+    from vllm.platforms import current_platform
+
+    return current_platform.is_xpu() and (
+        not current_platform.supports_fp8()
+        or getattr(current_platform, "is_xe_hpg", lambda: False)()
+    )
+
+
+def _guard_xpu_classmethod(
+    cls_obj: type[Any], reason: str, *, method_name: str = "is_supported"
+) -> None:
+    raw_attr = cls_obj.__dict__.get(method_name)
+    if raw_attr is None:
+        return
+    orig_func = (
+        raw_attr.__func__
+        if isinstance(raw_attr, (classmethod, staticmethod))
+        else raw_attr
+    )
+    if getattr(orig_func, "_is_a7x0_wrapped", False):
+        return
+    is_static = isinstance(raw_attr, staticmethod)
+
+    def _wrapped(*args: Any, **kwargs: Any):
+        if _is_dg2_fp8_disabled():
+            return False, reason
+        return orig_func(*args, **kwargs)
+
+    _wrapped._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+    if is_static:
+        setattr(cls_obj, method_name, staticmethod(_wrapped))
+    else:
+        setattr(cls_obj, method_name, classmethod(_wrapped))
+
+
+def install_quant_and_moe_oracle_fallbacks() -> None:
+    """Ensure FP8/MXFP4/MXFP8 linear kernels & MoE oracles degrade cleanly on DG2."""
+    # 1. Gate XPU & native torch._scaled_mm FP8 linear kernels (keep W8A16 intact)
+    try:
+        from vllm.model_executor.kernels.linear.scaled_mm import xpu as smm_xpu
+
+        _guard_xpu_classmethod(
+            smm_xpu.XPUW8A8FP8LinearKernel,
+            "XPUW8A8FP8Linear requires hardware FP8 (disabled on Arc A7X0 / DG2)",
+        )
+        _guard_xpu_classmethod(
+            smm_xpu.XPUFp8BlockScaledMMKernel,
+            "XPUFp8BlockScaledMM requires hardware FP8 (disabled on Arc A7X0 / DG2)",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime scaled_mm.xpu hook: %s", exc)
+
+    try:
+        from vllm.model_executor.kernels.linear.scaled_mm import pytorch as smm_pt
+
+        if hasattr(smm_pt, "_supports_torch_fp8_scaled_mm") and not getattr(
+            smm_pt._supports_torch_fp8_scaled_mm, "_is_a7x0_wrapped", False
+        ):
+            orig_supports_pt = smm_pt._supports_torch_fp8_scaled_mm
+
+            def _a7x0_supports_torch_fp8_scaled_mm() -> bool:
+                if _is_dg2_fp8_disabled():
+                    return False
+                return bool(orig_supports_pt())
+
+            _a7x0_supports_torch_fp8_scaled_mm._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            smm_pt._supports_torch_fp8_scaled_mm = _a7x0_supports_torch_fp8_scaled_mm
+
+        _guard_xpu_classmethod(
+            smm_pt.BlockWiseTorchFP8ScaledMMLinearKernel,
+            "BlockWiseTorchFP8ScaledMM requires hardware FP8 (disabled on Arc A7X0 / DG2).",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime scaled_mm.pytorch hook: %s", exc)
+
+    # 2. Gate XPU & Torch MXFP4 / MXFP8 linear kernels (fallback to Emulation)
+    try:
+        from vllm.model_executor.kernels.linear.mxfp4 import xpu as mxfp4_xpu
+
+        _guard_xpu_classmethod(
+            mxfp4_xpu.XPUMxFp4LinearKernel,
+            "XPUMxFp4 requires Xe2+ FP4 support (disabled on Arc A7X0 / DG2)",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime mxfp4.xpu hook: %s", exc)
+
+    try:
+        from vllm.model_executor.kernels.linear.mxfp4 import pytorch as mxfp4_pt
+
+        _guard_xpu_classmethod(
+            mxfp4_pt.TorchMxFp4LinearKernel,
+            "TorchMxFp4 requires Xe2+ FP4 support (disabled on Arc A7X0 / DG2)",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime mxfp4.pytorch hook: %s", exc)
+
+    try:
+        from vllm.model_executor.kernels.linear.mxfp8 import xpu as mxfp8_xpu
+
+        _guard_xpu_classmethod(
+            mxfp8_xpu.XPUMxFp8LinearKernel,
+            "XPUMxFp8 requires hardware FP8 (disabled on Arc A7X0 / DG2)",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime mxfp8.xpu hook: %s", exc)
+
+    try:
+        from vllm.model_executor.kernels.linear.mxfp8 import pytorch as mxfp8_pt
+
+        _guard_xpu_classmethod(
+            mxfp8_pt.TorchMxFp8LinearKernel,
+            "TorchMxFp8 requires hardware FP8 (disabled on Arc A7X0 / DG2)",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime mxfp8.pytorch hook: %s", exc)
+
+    # 3. Gate MoE FP8 / MXFP4 backend priority & XPUExperts on SYCL-TLA
+    try:
+        from vllm.model_executor.layers.fused_moe.experts import xpu_moe
+
+        raw_supp = xpu_moe.XPUExperts.__dict__.get("_supports_current_device")
+        if raw_supp is not None:
+            orig_supp = raw_supp.__func__ if isinstance(raw_supp, staticmethod) else raw_supp
+            if not getattr(orig_supp, "_is_a7x0_wrapped", False):
+
+                def _a7x0_xpu_experts_supported() -> bool:
+                    from vllm.platforms import current_platform
+
+                    if current_platform.is_xpu() and not getattr(
+                        current_platform, "supports_sycl_tla", lambda: True
+                    )():
+                        return False
+                    return bool(orig_supp())
+
+                _a7x0_xpu_experts_supported._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+                xpu_moe.XPUExperts._supports_current_device = staticmethod(  # type: ignore[assignment]
+                    _a7x0_xpu_experts_supported
+                )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime XPUExperts guard hook: %s", exc)
+
+    try:
+        from vllm.model_executor.layers.fused_moe.oracle import fp8 as moe_fp8
+
+        if hasattr(moe_fp8, "_get_priority_backends") and not getattr(
+            moe_fp8._get_priority_backends, "_is_a7x0_wrapped", False
+        ):
+            orig_fp8_prio = moe_fp8._get_priority_backends
+
+            def _a7x0_fp8_priority_backends(moe_config, weight_key, activation_key):
+                from vllm.platforms import current_platform
+
+                backends = list(orig_fp8_prio(moe_config, weight_key, activation_key))
+                if (
+                    current_platform.is_xpu()
+                    and not getattr(current_platform, "supports_sycl_tla", lambda: True)()
+                    and moe_fp8.Fp8MoeBackend.TRITON in backends
+                ):
+                    backends.insert(
+                        0, backends.pop(backends.index(moe_fp8.Fp8MoeBackend.TRITON))
+                    )
+                return backends
+
+            _a7x0_fp8_priority_backends._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            moe_fp8._get_priority_backends = _a7x0_fp8_priority_backends
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime fp8 MoE priority hook: %s", exc)
+
+    try:
+        from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as moe_mxfp4
+
+        if hasattr(moe_mxfp4, "_get_priority_backends") and not getattr(
+            moe_mxfp4._get_priority_backends, "_is_a7x0_wrapped", False
+        ):
+            orig_mxfp4_prio = moe_mxfp4._get_priority_backends
+
+            def _a7x0_mxfp4_priority_backends():
+                from vllm.platforms import current_platform
+
+                if current_platform.is_xpu() and not getattr(
+                    current_platform, "supports_sycl_tla", lambda: True
+                )():
+                    return [moe_mxfp4.Mxfp4MoeBackend.EMULATION]
+                return orig_mxfp4_prio()
+
+            _a7x0_mxfp4_priority_backends._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            moe_mxfp4._get_priority_backends = _a7x0_mxfp4_priority_backends
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime mxfp4 MoE priority hook: %s", exc)
+
 
 def select_silu_and_mul_backend(
     num_tokens: int,

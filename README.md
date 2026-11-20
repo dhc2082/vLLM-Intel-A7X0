@@ -47,13 +47,13 @@ vLLM-Intel-A7X0/
 
 1. **OOT 插件层 (`python/vllm_intel_a7x0`)**：
    - 自动识别 Arc A770 / A750 (`DG2` / `ACM-G10`)，覆盖多卡混插（如 `A770 + A750`）与核显共存的平台探测冲突。
-   - 收敛 `bfloat16 -> float16`，声明 `supports_fp8() = False`，禁用 `use_fp64_gumbel` 与 `VLLM_TRITON_USE_TD`。
-   - 为 `QwenGatedDeltaNetAttention` 与 `RMSNorm` 注册 OOT 覆写；默认关闭存在稳定性问题的 DG2 XPU Graph（`support_static_graph_mode() = False`）。
+   - 收敛 `bfloat16 -> float16`，声明 `supports_fp8() = False`，禁用 `use_fp64_gumbel` 与 `VLLM_TRITON_USE_TD`，并将缺失硬件加速的 W8A8 FP8 / MXFP4 / MXFP8 线性与 MoE 内核安全回退到 W8A16 / Emulation / Triton。
+   - 为 `QwenGatedDeltaNetAttention`、`RMSNorm` 与 `SiluAndMul` 注册 OOT 覆写；默认关闭存在稳定性问题的 DG2 XPU Graph（`support_static_graph_mode() = False`）。
    - 多卡混插时，通过 [`multi_gpu.py`](python/vllm_intel_a7x0/multi_gpu.py) 探测 PCIe ReBAR / KMD（`xe` vs `i915`），并在 PP>1 时自动计算显存加权的 `VLLM_PP_LAYER_PARTITION` 与安全的 oneCCL 参数。
 2. **原生 DG2 SYCL/ESIMD 扩展 (`csrc/a7x0`)**：
-   - `_a7x0_C` 提供 `esimd_gemv_w4a16`（兼容对称/非对称 Zero-Point）、`esimd_gemv_fp16`（按 28 vs 32 Xe-cores 动态 split-K）、`esimd_fused_add_rmsnorm` / `esimd_rmsnorm`（128-GRF VL=256/128/64/16），以及原生 Xe-HPG SIMD16 SLM Split-K 解码 `paged_attn_decode`（strided `NHD` 布局）。
+   - `_a7x0_C` 提供 `esimd_gemv_w4a16`（兼容对称/非对称 Zero-Point）、`esimd_gemv_fp16`（按 28 vs 32 Xe-cores 动态 split-K）、`esimd_fused_add_rmsnorm` / `esimd_rmsnorm`（128-GRF VL=256/128/64/16）、`esimd_silu_and_mul` / `esimd_rotary_embedding`，以及原生 Xe-HPG SIMD16 SLM Split-K 解码 `paged_attn_decode`（strided `NHD` 布局）。
 3. **最小化上游补丁 (`patches/`)**：
-   - `vllm-xpu-kernels` 增加 `acm-g10`/`dg2` AOT 探测；`vllm` 注入 `supports_triton_2d_block_io` 门控、显存对齐、`all_reduce` clone、线性层分发以及 **Triton Unified Attention DG2 128-GRF 配置**（`num_stages=1`, `num_warps=2/4`）。
+   - `vllm-xpu-kernels` 增加 `acm-g10`/`dg2` AOT 探测与 `setup.py` FA2/XE2 目标门控；`vllm` 注入 `supports_triton_2d_block_io` 门控、显存对齐、`all_reduce` clone、线性层/量化防呆回退，以及 **Triton Unified Attention / FusedMoE DG2 128-GRF 配置**（`num_stages=1`, `num_warps=2/4`）。
 
 ---
 

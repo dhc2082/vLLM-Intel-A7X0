@@ -1,0 +1,197 @@
+--- a/vllm/model_executor/kernels/linear/scaled_mm/xpu.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/xpu.py
+@@ -38,6 +38,13 @@
+     ) -> tuple[bool, str | None]:
+         if not current_platform.is_xpu():
+             return False, "XPUW8A8FP8Linear only support on XPU"
++        if not current_platform.supports_fp8() or getattr(
++            current_platform, "is_xe_hpg", lambda: False
++        )():
++            return (
++                False,
++                "XPUW8A8FP8Linear requires hardware FP8 (disabled on Arc A7X0 / DG2)",
++            )
+         return True, None
+ 
+     @classmethod
+@@ -200,6 +207,13 @@
+     ) -> tuple[bool, str | None]:
+         if not current_platform.is_xpu():
+             return False, "XPUFp8BlockScaledMM only support on XPU"
++        if not current_platform.supports_fp8() or getattr(
++            current_platform, "is_xe_hpg", lambda: False
++        )():
++            return (
++                False,
++                "XPUFp8BlockScaledMM requires hardware FP8 (disabled on Arc A7X0 / DG2)",
++            )
+         return True, None
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module):
+--- a/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/pytorch.py
+@@ -38,7 +38,9 @@
+     if current_platform.is_cpu():
+         return True
+     if current_platform.is_xpu():
+-        return True
++        return current_platform.supports_fp8() and not getattr(
++            current_platform, "is_xe_hpg", lambda: False
++        )()
+     if not current_platform.is_cuda_alike():
+         return False
+ 
+@@ -294,6 +296,14 @@
+     ) -> tuple[bool, str | None]:
+         if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+             return False, "requires CUDA, ROCm or XPU."
++        if current_platform.is_xpu() and (
++            not current_platform.supports_fp8()
++            or getattr(current_platform, "is_xe_hpg", lambda: False)()
++        ):
++            return (
++                False,
++                "BlockWiseTorchFP8ScaledMM requires hardware FP8 (disabled on Arc A7X0 / DG2).",
++            )
+         # torch._scaled_mm DeepSeek-style (1x128, 128x128) block scaling is
+         # only implemented for SM90 (Hopper) on NVIDIA CUDA. See PyTorch's
+         # _check_deepseek_support():
+--- a/vllm/model_executor/kernels/linear/mxfp4/xpu.py
++++ b/vllm/model_executor/kernels/linear/mxfp4/xpu.py
+@@ -24,6 +24,13 @@
+     ) -> tuple[bool, str | None]:
+         if not current_platform.is_xpu():
+             return False, "XPUMxFp4 only support on XPU"
++        if not current_platform.supports_fp8() or getattr(
++            current_platform, "is_xe_hpg", lambda: False
++        )():
++            return (
++                False,
++                "XPUMxFp4 requires Xe2+ FP4 support (disabled on Arc A7X0 / DG2)",
++            )
+         return True, None
+ 
+     @classmethod
+--- a/vllm/model_executor/kernels/linear/mxfp4/pytorch.py
++++ b/vllm/model_executor/kernels/linear/mxfp4/pytorch.py
+@@ -27,6 +27,13 @@
+     ) -> tuple[bool, str | None]:
+         if not current_platform.is_xpu():
+             return False, "TorchMxFp4 only supports XPU"
++        if not current_platform.supports_fp8() or getattr(
++            current_platform, "is_xe_hpg", lambda: False
++        )():
++            return (
++                False,
++                "TorchMxFp4 requires Xe2+ FP4 support (disabled on Arc A7X0 / DG2)",
++            )
+         return True, None
+ 
+     @classmethod
+--- a/vllm/model_executor/kernels/linear/mxfp8/xpu.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/xpu.py
+@@ -21,6 +21,13 @@
+     ) -> tuple[bool, str | None]:
+         if not current_platform.is_xpu():
+             return False, "XPUMxFp8 only support on XPU"
++        if not current_platform.supports_fp8() or getattr(
++            current_platform, "is_xe_hpg", lambda: False
++        )():
++            return (
++                False,
++                "XPUMxFp8 requires hardware FP8 (disabled on Arc A7X0 / DG2)",
++            )
+         return True, None
+ 
+     @classmethod
+--- a/vllm/model_executor/kernels/linear/mxfp8/pytorch.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/pytorch.py
+@@ -36,6 +36,13 @@
+         cls, compute_capability: int | None = None
+     ) -> tuple[bool, str | None]:
+         if current_platform.is_xpu():
++            if not current_platform.supports_fp8() or getattr(
++                current_platform, "is_xe_hpg", lambda: False
++            )():
++                return (
++                    False,
++                    "TorchMxFp8 requires hardware FP8 (disabled on Arc A7X0 / DG2)",
++                )
+             return True, None
+         if current_platform.is_cuda() and current_platform.has_device_capability(90):
+             return True, None
+--- a/vllm/model_executor/layers/fused_moe/oracle/fp8.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/fp8.py
+@@ -138,9 +138,13 @@
+             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
+ 
+     if current_platform.is_xpu():
+-        # XPU platform supports TritonExperts and XPUExpertsFp8,
+-        # move XPU backend to the front.
+-        _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.XPU)
++        if getattr(current_platform, "supports_sycl_tla", lambda: True)():
++            # XPU platform supports TritonExperts and XPUExpertsFp8,
++            # move XPU backend to the front.
++            _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.XPU)
++        else:
++            # Arc A7X0 (DG2) disables SYCL-TLA FP8 grouped GEMM; use Triton fallback.
++            _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
+ 
+     if current_platform.is_cpu():
+         # W8A8 first: it falls through to the W8A16 backend whenever the
+--- a/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+@@ -469,7 +469,9 @@
+             Mxfp4MoeBackend.EMULATION,
+         ]
+     if current_platform.is_xpu():
+-        return [Mxfp4MoeBackend.XPU]
++        if getattr(current_platform, "supports_sycl_tla", lambda: True)():
++            return [Mxfp4MoeBackend.XPU]
++        return [Mxfp4MoeBackend.EMULATION]
+     if current_platform.is_cpu():
+         return [Mxfp4MoeBackend.CPU]
+     _AVAILABLE_BACKENDS = [
+@@ -732,10 +734,19 @@
+         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
+ 
+     if current_platform.is_xpu():
++        fallback_backend = (
++            Mxfp4MoeBackend.XPU
++            if getattr(current_platform, "supports_sycl_tla", lambda: True)()
++            else Mxfp4MoeBackend.EMULATION
++        )
+         return oracle.return_or_raise(
+-            Mxfp4MoeBackend.XPU,
+-            kernel_classes=_requested_kernel_cls(Mxfp4MoeBackend.XPU, config),
+-            activation_key=None,
++            fallback_backend,
++            kernel_classes=_requested_kernel_cls(fallback_backend, config),
++            activation_key=(
++                None
++                if fallback_backend == Mxfp4MoeBackend.XPU
++                else requested_activation_key
++            ),
+         )
+ 
+     unsupported_log = "; ".join(
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_mxfp4.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_mxfp4.py
+@@ -78,9 +78,14 @@
+             logger.info_once("Using CutlassExpertsMxfp4 for MXFP4 MoE")
+             self.experts_cls = CutlassExpertsMxfp4
+         elif current_platform.is_xpu():
+-            self.mxfp4_backend = Mxfp4MoeBackend.XPU
+-            self.experts_cls = XPUExpertsMxFp4
+-            logger.info_once("Using XPUExpertsMxFp4 for MXFP4 MoE on XPU platform")
++            self.mxfp4_backend, experts_cls = select_mxfp4_moe_backend(moe)
++            assert experts_cls is not None
++            self.experts_cls = experts_cls
++            logger.info_once(
++                "Using %s (%s) for MXFP4 MoE on XPU platform",
++                self.experts_cls.__name__,
++                self.mxfp4_backend.value,
++            )
+         else:
+             logger.info_once("Using MarlinExperts for MXFP4 MoE")
+             self.experts_cls = MarlinExperts
