@@ -264,6 +264,8 @@ class ArcA7X0Platform(XPUPlatform):
         "VLLM_A7X0_ESIMD_CUSTOM_OPS",
         "VLLM_A7X0_ENABLE_XPU_GRAPH",
         "VLLM_A7X0_STRICT_BACKEND",
+        "VLLM_A7X0_CPU_PLE",
+        "VLLM_A7X0_CPU_PLE_DTYPE",
     ]
 
     def __init__(self) -> None:
@@ -806,6 +808,39 @@ class ArcA7X0Platform(XPUPlatform):
                 "Arc A7X0 (DG2) cannot execute Xe2/Xe3 FlashAttention SYCL-TLA "
                 "kernels; overriding FLASH_ATTN -> TRITON_ATTN."
             )
+
+        # Issue #12: verify DG2 64 KiB shared-memory budget before accepting requests.
+        head_size = getattr(attn_selector_config, "head_size", None)
+        if isinstance(head_size, int) and head_size > 0:
+            from .triton_a7x0_config import (
+                DG2_MAX_SLM_BYTES,
+                validate_dg2_triton_attn_slm,
+            )
+
+            q_dtype = getattr(attn_selector_config, "dtype", None)
+            elem_size = getattr(q_dtype, "itemsize", None)
+            if not isinstance(elem_size, int) or elem_size <= 0:
+                q_dtype_str = str(q_dtype).lower()
+                elem_size = (
+                    4
+                    if "32" in q_dtype_str
+                    else (1 if "fp8" in q_dtype_str or "float8" in q_dtype_str else 2)
+                )
+            kv_str = str(kv_cache_dtype or "").lower()
+            is_fp8_kv = kv_str.startswith("fp8")
+            fits_slm, req_slm, sel_cfg = validate_dg2_triton_attn_slm(
+                head_size=head_size,
+                element_size=elem_size,
+                is_fp8_kv=is_fp8_kv,
+            )
+            if not fits_slm:
+                raise ValueError(
+                    f"TRITON_ATTN configuration (head_size={head_size}, dtype={q_dtype}, "
+                    f"TILE_SIZE={sel_cfg.tile_size}, num_stages={sel_cfg.num_stages}) "
+                    f"requires {req_slm} bytes of shared memory, exceeding Intel Arc "
+                    f"A7X0 (DG2) hardware limit ({DG2_MAX_SLM_BYTES} bytes). "
+                    "Use '--dtype float16' or '--attention-backend TORCH_SDPA'."
+                )
 
         if _env_flag("VLLM_A7X0_USE_CUSTOM_ATTN", default="0"):
             from .paged_attn_a7x0 import get_a7x0_attention_backend_path

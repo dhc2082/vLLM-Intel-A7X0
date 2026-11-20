@@ -1,0 +1,38 @@
+--- a/vllm/model_executor/layers/vocab_parallel_embedding.py
++++ b/vllm/model_executor/layers/vocab_parallel_embedding.py
+@@ -343,6 +343,35 @@
+         if params_dtype is None:
+             params_dtype = torch.get_default_dtype()
+         self.params_dtype = params_dtype
++
++        # Optional host-resident Per-Layer Embedding (PLE) path for 8 GiB DG2 GPUs
++        # (e.g. Gemma 4 E4B 5.25 GiB BF16 embed_tokens_per_layer table).
++        if (
++            not isinstance(self, ParallelLMHead)
++            and isinstance(self.quant_method, UnquantizedEmbeddingMethod)
++            and not getattr(self.quant_method, "_is_a7x0_host_ple_method", False)
++            and "embed_tokens_per_layer" in self.prefix
++        ):
++            try:
++                from vllm_intel_a7x0.host_ple import (
++                    build_host_resident_embedding_method,
++                    resolve_host_ple_storage_dtype,
++                    should_use_host_ple,
++                )
++
++                _ple_storage_dtype = resolve_host_ple_storage_dtype(self.params_dtype)
++                _ple_elem_size = getattr(_ple_storage_dtype, "itemsize", 2)
++                _ple_shard_bytes = (
++                    self.num_embeddings_per_partition
++                    * self.embedding_dim
++                    * _ple_elem_size
++                )
++                if should_use_host_ple(prefix=self.prefix, shard_bytes=_ple_shard_bytes):
++                    self.quant_method = build_host_resident_embedding_method(
++                        self.params_dtype, storage_dtype=_ple_storage_dtype
++                    )
++            except ImportError:
++                pass
+         assert (
+             self.shard_indices.num_elements_padded == self.num_embeddings_per_partition
+         )

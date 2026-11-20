@@ -1,29 +1,56 @@
 --- a/vllm/v1/attention/ops/triton_unified_attention.py
 +++ b/vllm/v1/attention/ops/triton_unified_attention.py
-@@ -44,6 +44,15 @@
+@@ -44,6 +44,41 @@
  
      is_gfx1201 = on_gfx1201()
      is_gfx1100 = on_gfx1100()
 +
 +
++_DG2_HW_CACHE: bool | None = None
++_DG2_MAX_SLM_BYTES = 65536
++
++
 +def _is_xpu_dg2_platform() -> bool:
++    global _DG2_HW_CACHE
 +    if not current_platform.is_xpu():
 +        return False
 +    is_xe_hpg_fn = getattr(current_platform, "is_xe_hpg", None)
 +    if callable(is_xe_hpg_fn):
 +        return bool(is_xe_hpg_fn())
-+    return False
++    if _DG2_HW_CACHE is not None:
++        return _DG2_HW_CACHE
++    detected = False
++    try:
++        xpu_c = getattr(getattr(torch, "ops", None), "_xpu_C", None)
++        is_dg2_op = getattr(xpu_c, "is_dg2", None)
++        if callable(is_dg2_op):
++            detected = bool(is_dg2_op(-1))
++        elif hasattr(torch, "xpu") and torch.xpu.is_available():
++            dev_idx = torch.xpu.current_device()
++            dev_name = str(torch.xpu.get_device_name(dev_idx)).lower()
++            detected = any(
++                tok in dev_name
++                for tok in ("a770", "a750", "arc(tm) a7", "arc a7", "dg2", "acm-g10")
++            )
++            if not detected:
++                props = torch.xpu.get_device_properties(dev_idx)
++                detected = getattr(props, "device_id", None) in (0x56A0, 0x56A1)
++    except Exception:
++        detected = False
++    _DG2_HW_CACHE = detected
++    return detected
  
  # The tables are keyed by the padded head size (next power of 2), which the kernel's
  # tiles use: head_size 96 runs as 128, 192 as 256.
-@@ -1353,6 +1362,41 @@
+@@ -1353,6 +1388,54 @@
                  )
                  if config is not None:
                      TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
-+    elif _is_xpu_dg2_platform() and not is_batch_invariant:
-+        # Intel Arc A7X0 (ACM-G10 / DG2 / Xe-HPG): 128 GRFs/thread, no
-+        # SPV_INTEL_2d_block_io or async SLM prefetch -> clamp num_stages=1,
-+        # narrow TILE_SIZE, and cap warps to eliminate GRF register spilling.
++    elif _is_xpu_dg2_platform():
++        # Intel Arc A7X0 (ACM-G10 / DG2 / Xe-HPG): 128 GRFs/thread, 64 KiB SLM,
++        # no SPV_INTEL_2d_block_io or async SLM prefetch -> clamp num_stages=1,
++        # narrow TILE_SIZE (16 for 128/256/512-head FP16 -> 48 KiB <= 64 KiB),
++        # and cap warps to eliminate SLM OutOfResources and GRF spilling.
 +        is_fp8_kv = kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
 +        try:
 +            from vllm_intel_a7x0.triton_a7x0_config import get_dg2_triton_attn_config
@@ -34,6 +61,7 @@
 +                is_3d=use_3d,
 +                element_size=q.element_size(),
 +                is_fp8_kv=is_fp8_kv,
++                block_m_hint=BLOCK_M,
 +            )
 +            dg2_tile = dg2_cfg.tile_size
 +            launch_num_warps = dg2_cfg.num_warps
@@ -55,6 +83,17 @@
 +            TILE_SIZE_DECODE = min(dg2_tile, block_size) if use_td else dg2_tile
 +        else:
 +            TILE_SIZE_PREFILL = min(dg2_tile, block_size) if use_td else dg2_tile
++
++        est_tile = TILE_SIZE_DECODE if use_3d else TILE_SIZE_PREFILL
++        est_stages = max(1, launch_num_stages or 1)
++        est_slm = (BLOCK_M + 2 * est_tile * est_stages) * head_size_padded * q.element_size()
++        if est_slm > _DG2_MAX_SLM_BYTES:
++            raise ValueError(
++                f"Triton unified_attention exceeds DG2 64 KiB shared memory limit: "
++                f"required={est_slm} B > {_DG2_MAX_SLM_BYTES} B "
++                f"(head_size={head_size}, BLOCK_M={BLOCK_M}, TILE_SIZE={est_tile}, "
++                f"dtype={q.dtype})."
++            )
  
      # The kernel signature is the same for 2D and 3D — only the launch
      # grid + a handful of constexpr toggles differ.  Per-token-head scale

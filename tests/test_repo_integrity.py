@@ -60,6 +60,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "vllm/distributed/parallel_state.py",
             "vllm/utils/torch_utils.py",
             "vllm/model_executor/layers/utils.py",
+            "vllm/model_executor/layers/vocab_parallel_embedding.py",
             "vllm/model_executor/kernels/linear/mixed_precision/xpu.py",
             "vllm/model_executor/kernels/linear/scaled_mm/xpu.py",
             "vllm/model_executor/kernels/linear/scaled_mm/pytorch.py",
@@ -70,6 +71,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "vllm/model_executor/kernels/linear/mxfp8/pytorch.py",
         ]
         patch_files = sorted((ROOT_DIR / "patches" / "vllm").glob("*.patch"))
+        self.assertGreaterEqual(len(patch_files), 6)
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
             for rel in patched_rel_files:
@@ -396,6 +398,29 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         self.assertIn("memory_reserved", vllm_patch_0002)
         self.assertIn("memory_allocated", vllm_patch_0002)
         self.assertIn("native_total - torch_used", vllm_patch_0002)
+
+        # Issue #11: optional host-resident PLE patch for 5.25 GiB Gemma 4 E4B PLE on 8 GiB Arc A750
+        vllm_patch_0006 = (
+            ROOT_DIR / "patches" / "vllm" / "0006-a7x0-host-resident-ple.patch"
+        )
+        self.assertTrue(vllm_patch_0006.is_file())
+        p0006_txt = vllm_patch_0006.read_text(encoding="utf-8")
+        self.assertIn("embed_tokens_per_layer", p0006_txt)
+        self.assertIn("build_host_resident_embedding_method", p0006_txt)
+
+        # Issue #12: DG2 64 KiB SLM guard and 512-head narrow-tile Triton launch clamp
+        vllm_patch_0001 = (
+            ROOT_DIR / "patches" / "vllm" / "0001-a7x0-triton-td-and-moe-guard.patch"
+        ).read_text(encoding="utf-8")
+        vllm_patch_0003 = (
+            ROOT_DIR / "patches" / "vllm" / "0003-a7x0-triton-grf-configs.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_dg2_slm_error", vllm_patch_0001)
+        self.assertIn("validate_configuration", vllm_patch_0001)
+        self.assertIn("65536", vllm_patch_0001)
+        self.assertIn("_DG2_MAX_SLM_BYTES = 65536", vllm_patch_0003)
+        self.assertIn("0x56A0", vllm_patch_0003)
+        self.assertIn("block_m_hint=BLOCK_M", vllm_patch_0003)
 
         # Issue #3: FindoneDNN.cmake + setup.py honor vendored third_party/oneDNN offline
         xk_patch_0003 = (

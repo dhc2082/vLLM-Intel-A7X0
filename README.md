@@ -120,6 +120,8 @@ python3 -B benchmarks/bench_a7x0_kernels.py
 | `VLLM_A7X0_AUTO_FP16` | `1` | 自动将配置中的 `bfloat16` 转换为 `float16`（设 `0` 则严格拒收 `bfloat16`） |
 | `VLLM_A7X0_ASSUME_NO_P2P` | `0` | 设为 `1`（或检测到 ReBAR 关闭）时自动注入 `CCL_ZE_IPC_EXCHANGE=sockets` |
 | `VLLM_A7X0_STRICT_BACKEND` | `0` | 设为 `1` 时对不受支持的 `FLASH_ATTN` 直接报错而非静默回退为 `TRITON_ATTN` |
+| `VLLM_A7X0_CPU_PLE` | `auto` | 超大未量化逐层词表（如官方 Gemma 4 E4B 5.25 GiB `embed_tokens_per_layer`）驻留主机内存开关：`auto` 在 8 GiB A750 上自动启用，`1` 强制开启，`0` 关闭 |
+| `VLLM_A7X0_CPU_PLE_DTYPE` | `auto` | 主机驻留 PLE 权重存储精度（`auto` 保留官方 checkpoint 的 `bfloat16` 权重并在查表后转回运行精度，或显式设为 `bf16`/`fp16`/`fp32`） |
 | `VLLM_A7X0_GDN_MODE` | `xpu_triton` | Qwen GatedDeltaNet 注意力路由模式（`xpu_triton` 或 `cuda` fallback） |
 | `ZE_ENABLE_PCI_ID_ORDERING` / `ZE_AFFINITY_MASK` | `1` / 未设置 | 锁定 Level Zero PCI 设备序并可屏蔽集显（核显共存时推荐仅保留独显 ID） |
 | `CCL_ATL_TRANSPORT` / `CCL_ZE_ENABLE` / `CCL_ZE_IPC_EXCHANGE` | `ofi` / `1` / `sockets`(按需) | 多卡 oneCCL 传输与无 P2P 主板安全 IPC 开关 |

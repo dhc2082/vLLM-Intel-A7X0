@@ -1,13 +1,103 @@
 --- a/vllm/v1/attention/backends/triton_attn.py
 +++ b/vllm/v1/attention/backends/triton_attn.py
-@@ -574,7 +574,9 @@
+@@ -404,6 +404,52 @@
+     @classmethod
+     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+         return True
++
++    @classmethod
++    def _dg2_slm_error(
++        cls,
++        head_size: int | None,
++        dtype: torch.dtype | None,
++        kv_dtype: str | None,
++        block_m: int = 16,
++    ) -> str | None:
++        if not current_platform.is_xpu():
++            return None
++        is_dg2 = getattr(current_platform, "is_xe_hpg", lambda: False)()
++        if not is_dg2:
++            try:
++                from vllm.v1.attention.ops.triton_unified_attention import (
++                    _is_xpu_dg2_platform,
++                )
++
++                is_dg2 = _is_xpu_dg2_platform()
++            except Exception:
++                is_dg2 = False
++        if not is_dg2 or not isinstance(head_size, int) or head_size <= 0:
++            return None
++        hs_padded = next_power_of_2(head_size)
++        elem_size = get_dtype_size(dtype) if dtype is not None else 2
++        is_fp8_kv = isinstance(kv_dtype, str) and kv_dtype.lower().startswith("fp8")
++        min_tile = 32 if (elem_size == 1 or is_fp8_kv) else 16
++        req_slm = (max(16, block_m) + 2 * min_tile) * hs_padded * elem_size
++        if req_slm > 65536:
++            return (
++                f"DG2 shared memory limit exceeded (required={req_slm} B > 65536 B "
++                f"for head_size={head_size}, block_m={block_m}, dtype={dtype}, "
++                f"kv_cache_dtype={kv_dtype})"
++            )
++        return None
++
++    @classmethod
++    def validate_configuration(cls, *args, **kwargs) -> list[str]:
++        invalid_reasons = super().validate_configuration(*args, **kwargs)
++        head_size = kwargs.get("head_size", args[0] if len(args) > 0 else None)
++        dtype = kwargs.get("dtype", args[1] if len(args) > 1 else None)
++        kv_dtype = kwargs.get("kv_cache_dtype", args[2] if len(args) > 2 else None)
++        slm_err = cls._dg2_slm_error(head_size, dtype, kv_dtype)
++        if slm_err is not None:
++            invalid_reasons.append(slm_err)
++        return invalid_reasons
+ 
+ 
+ class TritonAttentionImpl(AttentionImpl):
+@@ -572,9 +618,46 @@
+         #   - unset (None): auto-select (TD on for XPU, off elsewhere),
+         #   - ``1``: force TD on regardless of platform,
          #   - ``0``: force TD off regardless of platform (useful for A/B).
++        if current_platform.is_xpu():
++            _q_dtype = torch.get_default_dtype()
++            try:
++                from vllm.config import get_current_vllm_config
++
++                _cfg = get_current_vllm_config()
++                if (
++                    _cfg.model_config is not None
++                    and _cfg.model_config.dtype is not None
++                ):
++                    _q_dtype = _cfg.model_config.dtype
++            except Exception:
++                pass
++            _block_m = (
++                16
++                if self.num_queries_per_kv <= 16
++                else next_power_of_2(self.num_queries_per_kv)
++            )
++            _dg2_slm_err = TritonAttentionBackend._dg2_slm_error(
++                self.head_size, _q_dtype, self.kv_cache_dtype, block_m=_block_m
++            )
++            if _dg2_slm_err is not None:
++                raise ValueError(_dg2_slm_err)
++
          td_override = envs.VLLM_TRITON_USE_TD
          if td_override is None:
 -            self.use_td = current_platform.is_xpu()
-+            self.use_td = current_platform.is_xpu() and getattr(
-+                current_platform, "supports_triton_2d_block_io", lambda: True
-+            )()
++            _supports_td = getattr(
++                current_platform, "supports_triton_2d_block_io", None
++            )
++            if callable(_supports_td):
++                self.use_td = current_platform.is_xpu() and bool(_supports_td())
++            else:
++                try:
++                    from vllm.v1.attention.ops.triton_unified_attention import (
++                        _is_xpu_dg2_platform,
++                    )
++
++                    self.use_td = current_platform.is_xpu() and not _is_xpu_dg2_platform()
++                except Exception:
++                    self.use_td = current_platform.is_xpu()
          else:
              self.use_td = td_override
          self._set_kv_ptr_range = current_platform.is_rocm()

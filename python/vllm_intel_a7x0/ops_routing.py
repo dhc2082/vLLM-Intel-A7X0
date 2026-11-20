@@ -936,14 +936,137 @@ def register_rmsnorm_oot_override() -> bool:
     return True
 
 
+def install_triton_dg2_slm_guard() -> bool:
+    """Guard unpatched upstream Triton unified_attention against DG2 64 KiB SLM OOM.
+
+    When ``patches/vllm/0003-a7x0-triton-grf-configs.patch`` is already applied,
+    ``_is_xpu_dg2_platform`` is present on ``triton_unified_attention`` and handles
+    clamping directly. When running on stock/published ``vllm 0.34.0+xpu`` with
+    only the OOT plugin installed, this guard ensures ``TILE_SIZE``, ``num_warps``,
+    and ``num_stages`` stay within DG2's 65,536 B shared-memory hardware limit
+    (fixing Gemma 4 512-head FP16 ``Required: 81920, Hardware limit: 65536``).
+    """
+    try:
+        import vllm.v1.attention.ops.triton_unified_attention as tua_mod
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping Triton DG2 SLM runtime guard: %s", exc)
+        return False
+
+    if hasattr(tua_mod, "_is_xpu_dg2_platform"):
+        return True
+
+    from .triton_a7x0_config import (
+        DG2_MAX_SLM_BYTES,
+        estimate_triton_unified_attn_slm_bytes,
+        get_dg2_triton_attn_config,
+    )
+
+    def _is_dg2_runtime() -> bool:
+        from vllm.platforms import current_platform
+
+        return current_platform.is_xpu() and getattr(
+            current_platform, "is_xe_hpg", lambda: False
+        )()
+
+    orig_get_tile = getattr(tua_mod, "_get_tile_size", None)
+    if callable(orig_get_tile) and not getattr(orig_get_tile, "_is_a7x0_wrapped", False):
+
+        def _a7x0_get_tile_size(
+            head_size: int,
+            sliding_window: int,
+            element_size: int,
+            is_prefill: bool,
+        ) -> int:
+            if _is_dg2_runtime():
+                hs_padded = 1 << max(0, int(head_size) - 1).bit_length()
+                cfg = get_dg2_triton_attn_config(
+                    head_size_padded=hs_padded,
+                    max_seqlen_q=64 if is_prefill else 1,
+                    is_3d=not is_prefill,
+                    element_size=int(element_size),
+                    is_fp8_kv=False,
+                )
+                return cfg.tile_size
+            return orig_get_tile(head_size, sliding_window, element_size, is_prefill)
+
+        _a7x0_get_tile_size._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+        tua_mod._get_tile_size = _a7x0_get_tile_size  # type: ignore[attr-defined]
+
+    orig_kernel = getattr(tua_mod, "kernel_unified_attention", None)
+    if orig_kernel is not None and not getattr(orig_kernel, "_is_a7x0_dg2_proxy", False):
+
+        class _DG2TritonKernelProxy:
+            _is_a7x0_dg2_proxy = True
+
+            def __init__(self, target: Any) -> None:
+                self._target = target
+
+            def __getitem__(self, grid: Any):
+                launcher = self._target[grid]
+
+                def _dg2_launch(*args: Any, **kwargs: Any):
+                    if _is_dg2_runtime() and "HEAD_SIZE_PADDED" in kwargs:
+                        hs_padded = int(kwargs["HEAD_SIZE_PADDED"])
+                        is_3d = bool(kwargs.get("IS_3D", False))
+                        block_m = int(kwargs.get("BLOCK_M", 16))
+                        q_tensor = kwargs.get("query_ptr")
+                        elem_size = (
+                            int(q_tensor.element_size())
+                            if hasattr(q_tensor, "element_size")
+                            else 2
+                        )
+                        kv_mode = kwargs.get("KV_QUANT_MODE")
+                        is_fp8_kv = "FP8_PER_TENSOR" in str(kv_mode)
+                        cfg = get_dg2_triton_attn_config(
+                            head_size_padded=hs_padded,
+                            max_seqlen_q=1 if is_3d else 64,
+                            is_3d=is_3d,
+                            element_size=elem_size,
+                            is_fp8_kv=is_fp8_kv,
+                            block_m_hint=block_m,
+                        )
+                        cur_tile = int(kwargs.get("TILE_SIZE", cfg.tile_size))
+                        if cur_tile > cfg.tile_size:
+                            kwargs["TILE_SIZE"] = cfg.tile_size
+                            cur_tile = cfg.tile_size
+                        kwargs["num_warps"] = cfg.num_warps
+                        kwargs["num_stages"] = cfg.num_stages
+                        req_slm = estimate_triton_unified_attn_slm_bytes(
+                            head_size_padded=hs_padded,
+                            tile_size=cur_tile,
+                            element_size=elem_size,
+                            block_m=block_m,
+                            num_stages=cfg.num_stages,
+                        )
+                        if req_slm > DG2_MAX_SLM_BYTES:
+                            raise ValueError(
+                                f"Triton unified_attention exceeds DG2 64 KiB shared "
+                                f"memory limit: required={req_slm} B > {DG2_MAX_SLM_BYTES} B "
+                                f"(HEAD_SIZE_PADDED={hs_padded}, BLOCK_M={block_m}, "
+                                f"TILE_SIZE={cur_tile}, element_size={elem_size})."
+                            )
+                    return launcher(*args, **kwargs)
+
+                return _dg2_launch
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._target, name)
+
+        tua_mod.kernel_unified_attention = _DG2TritonKernelProxy(orig_kernel)  # type: ignore[attr-defined]
+
+    return True
+
+
 def register_all_a7x0_ops() -> None:
     global _ROUTING_REGISTERED
     if _ROUTING_REGISTERED:
         return
 
+    from .host_ple import install_host_ple_hook
     from .platform import install_a7x0_memory_accounting
 
     install_a7x0_memory_accounting()
+    install_host_ple_hook()
 
     try:
         import vllm_intel_a7x0._a7x0_C  # noqa: F401
@@ -958,4 +1081,5 @@ def register_all_a7x0_ops() -> None:
     register_rmsnorm_oot_override()
     register_silu_and_mul_oot_override()
     install_runtime_dispatch_fallbacks()
+    install_triton_dg2_slm_guard()
     _ROUTING_REGISTERED = True
