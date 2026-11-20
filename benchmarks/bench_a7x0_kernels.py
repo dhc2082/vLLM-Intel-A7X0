@@ -64,6 +64,14 @@ def build_standard_workloads(sku: str = "A770") -> list[KernelWorkloadResult]:
         ),
         # M=4, K=3584 ESIMD Fused Add-RMSNorm: read h,r,w write r,h -> ~4*M*K*2 + K*2
         ("esimd_fused_add_rmsnorm", "M=4,K=3584,fp16", 4 * 4 * 3584 * 2 + 3584 * 2),
+        # M=4, 2*D=22016 (D=11008) ESIMD SwiGLU decode: read 2*D, write D
+        ("esimd_silu_and_mul", "M=4,D=11008,fp16", 4 * 3 * 11008 * 2),
+        # M=4, QH=32, KVH=8, D=128 RoPE in-place: read/write Q,K + cos_sin
+        (
+            "esimd_rotary_embedding",
+            "M=4,QH=32,KVH=8,D=128,neox",
+            4 * 2 * (32 + 8) * 128 * 2 + 4 * 128 * 2,
+        ),
         # B=1, q_heads=32, kv_heads=8, hs=128, ctx=2048 NHD decode PagedAttention (K+V+Q+O)
         (
             "paged_attn_decode",
@@ -242,6 +250,77 @@ def run_live_xpu_benchmarks(
             effective_gbps=round(gbps_attn, 2),
             peak_bw_pct=round(100.0 * gbps_attn / peak, 1),
             max_abs_err=round(err_attn, 6),
+            mode="live_xpu",
+        )
+    )
+
+    # 4. ESIMD SwiGLU (silu_and_mul) parity & bandwidth
+    sm, sd = 4, 11008
+    sw_in = torch.randn((sm, 2 * sd), dtype=torch.float16, device=dev) * 0.5
+    sw_out = torch.empty((sm, sd), dtype=torch.float16, device=dev)
+    sw_ref = F.silu(sw_in[:, :sd]) * sw_in[:, sd:]
+    torch.ops._a7x0_C.esimd_silu_and_mul(sw_in, sw_out)
+    torch.xpu.synchronize()
+    err_sw = float((sw_out - sw_ref).abs().max().item())
+    us_sw = _measure_xpu_kernel(
+        lambda: torch.ops._a7x0_C.esimd_silu_and_mul(sw_in, sw_out),
+        warmup,
+        iters,
+        torch,
+    )
+    bytes_sw = sm * 3 * sd * 2
+    gbps_sw = bytes_sw / (us_sw * 1e3)
+    results.append(
+        KernelWorkloadResult(
+            kernel="esimd_silu_and_mul",
+            shape_desc=f"M={sm},D={sd},fp16",
+            bytes_transferred=bytes_sw,
+            theoretical_min_us=round(_theoretical_us(bytes_sw, peak), 3),
+            measured_us=round(us_sw, 2),
+            effective_gbps=round(gbps_sw, 2),
+            peak_bw_pct=round(100.0 * gbps_sw / peak, 1),
+            max_abs_err=round(err_sw, 6),
+            mode="live_xpu",
+        )
+    )
+
+    # 5. ESIMD Rotary Embedding (NeoX) parity & bandwidth
+    rm_t, r_qh, r_kvh, r_d = 4, 32, 8, 128
+    pos = torch.arange(rm_t, dtype=torch.long, device=dev)
+    q_r = torch.randn((rm_t, r_qh, r_d), dtype=torch.float16, device=dev) * 0.2
+    k_r = torch.randn((rm_t, r_kvh, r_d), dtype=torch.float16, device=dev) * 0.2
+    cs = torch.randn((64, r_d), dtype=torch.float16, device=dev) * 0.5
+    q_ref_in = q_r.clone()
+    cos_t = cs[pos, : r_d // 2].unsqueeze(1)
+    sin_t = cs[pos, r_d // 2 :].unsqueeze(1)
+    q0, q1 = q_ref_in[..., : r_d // 2], q_ref_in[..., r_d // 2 :]
+    q_ref_out = torch.cat([q0 * cos_t - q1 * sin_t, q1 * cos_t + q0 * sin_t], dim=-1)
+
+    q_live = q_r.clone()
+    k_live = k_r.clone()
+    torch.ops._a7x0_C.esimd_rotary_embedding(pos, q_live, k_live, r_d, cs, True)
+    torch.xpu.synchronize()
+    err_rope = float((q_live - q_ref_out).abs().max().item())
+    us_rope = _measure_xpu_kernel(
+        lambda: torch.ops._a7x0_C.esimd_rotary_embedding(
+            pos, q_live, k_live, r_d, cs, True
+        ),
+        warmup,
+        iters,
+        torch,
+    )
+    bytes_rope = rm_t * 2 * (r_qh + r_kvh) * r_d * 2 + rm_t * r_d * 2
+    gbps_rope = bytes_rope / (us_rope * 1e3)
+    results.append(
+        KernelWorkloadResult(
+            kernel="esimd_rotary_embedding",
+            shape_desc=f"M={rm_t},QH={r_qh},KVH={r_kvh},D={r_d},neox",
+            bytes_transferred=bytes_rope,
+            theoretical_min_us=round(_theoretical_us(bytes_rope, peak), 3),
+            measured_us=round(us_rope, 2),
+            effective_gbps=round(gbps_rope, 2),
+            peak_bw_pct=round(100.0 * gbps_rope / peak, 1),
+            max_abs_err=round(err_rope, 6),
             mode="live_xpu",
         )
     )

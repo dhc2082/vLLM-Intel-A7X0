@@ -45,6 +45,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         patched_rel_files = [
             "vllm/v1/attention/backends/triton_attn.py",
             "vllm/v1/attention/ops/triton_unified_attention.py",
+            "vllm/model_executor/layers/fused_moe/fused_moe.py",
             "vllm/model_executor/layers/fused_moe/utils.py",
             "vllm/model_executor/layers/fused_moe/experts/xpu_moe.py",
             "vllm/model_executor/layers/fused_moe/oracle/unquantized.py",
@@ -80,6 +81,25 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
                 p = tmp_root / rel
                 ast.parse(p.read_text(encoding="utf-8"), filename=rel)
 
+        # Verify patched vllm-xpu-kernels/setup.py also parses cleanly and gates FA2 on DG2
+        xk_setup_patch = ROOT_DIR / "patches" / "vllm-xpu-kernels" / "0002-dg2-setup-extension-gating.patch"
+        self.assertTrue(xk_setup_patch.is_file())
+        with tempfile.TemporaryDirectory() as xktmp:
+            xk_root = Path(xktmp)
+            shutil.copy2(
+                ROOT_DIR / "third_party" / "vllm-xpu-kernels" / "setup.py",
+                xk_root / "setup.py",
+            )
+            xk_apply = subprocess.run(
+                ["patch", "-d", str(xk_root), "-p1", "--forward"],
+                input=xk_setup_patch.read_text(encoding="utf-8"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(xk_apply.returncode, 0, msg=xk_apply.stdout + xk_apply.stderr)
+            ast.parse((xk_root / "setup.py").read_text(encoding="utf-8"), filename="setup.py")
+
     def test_dg2_sycl_kernels_free_of_banned_intrinsics(self) -> None:
         csrc_dir = ROOT_DIR / "csrc" / "a7x0"
         expected_kernels = [
@@ -87,6 +107,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "esimd_gemv_fp16.sycl",
             "esimd_rmsnorm_a7x0.sycl",
             "sycl_paged_attn_a7x0.sycl",
+            "esimd_act_rope_a7x0.sycl",
         ]
         for fname in expected_kernels:
             text = (csrc_dir / fname).read_text(encoding="utf-8")
@@ -106,6 +127,8 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "esimd_fused_add_rmsnorm",
             "esimd_rmsnorm",
             "paged_attn_decode",
+            "esimd_silu_and_mul",
+            "esimd_rotary_embedding",
         ):
             self.assertIn(op_name, bindings)
 

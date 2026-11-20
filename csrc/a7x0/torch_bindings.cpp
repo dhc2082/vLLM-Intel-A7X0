@@ -42,6 +42,16 @@ at::Tensor op_paged_attn_decode(
     double scale,
     double softcap,
     int64_t sliding_window);
+at::Tensor op_esimd_silu_and_mul(
+    const at::Tensor& input,
+    at::Tensor& output);
+void op_esimd_rotary_embedding(
+    const at::Tensor& positions,
+    at::Tensor& query,
+    const std::optional<at::Tensor>& key,
+    int64_t head_size,
+    const at::Tensor& cos_sin_cache,
+    bool is_neox_style);
 
 }  // namespace vllm_a7x0
 
@@ -83,4 +93,16 @@ TORCH_LIBRARY(_a7x0_C, m) {
       "Tensor block_table, Tensor seq_lens, Tensor(a!) output, "
       "float scale, float softcap=0.0, int sliding_window=-1) -> Tensor");
   m.impl("paged_attn_decode", torch::kXPU, &vllm_a7x0::op_paged_attn_decode);
+
+  m.def("esimd_silu_and_mul(Tensor input, Tensor(a!) output) -> Tensor");
+  m.impl("esimd_silu_and_mul", torch::kXPU, &vllm_a7x0::op_esimd_silu_and_mul);
+
+  m.def(
+      "esimd_rotary_embedding(Tensor positions, Tensor(a!) query, "
+      "Tensor(b!)? key, int head_size, Tensor cos_sin_cache, "
+      "bool is_neox_style) -> ()");
+  m.impl(
+      "esimd_rotary_embedding",
+      torch::kXPU,
+      &vllm_a7x0::op_esimd_rotary_embedding);
 }

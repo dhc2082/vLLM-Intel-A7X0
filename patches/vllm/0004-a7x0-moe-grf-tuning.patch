@@ -1,0 +1,38 @@
+--- a/vllm/model_executor/layers/fused_moe/fused_moe.py
++++ b/vllm/model_executor/layers/fused_moe/fused_moe.py
+@@ -1403,6 +1403,35 @@
+             "SPLIT_K": 1,
+         }
+ 
++    if current_platform.is_xpu() and getattr(
++        current_platform, "is_xe_hpg", lambda: False
++    )():
++        try:
++            from vllm_intel_a7x0.moe_a7x0_config import get_dg2_fused_moe_config
++
++            return get_dg2_fused_moe_config(
++                M, E, N, K, topk, dtype, block_shape=block_shape
++            )
++        except ImportError:
++            if dtype in ["int4_w4a16", "int8_w8a16"] and block_shape is not None:
++                bm = 16 if M <= 20 else (32 if M <= 40 else 64)
++                return {
++                    "BLOCK_SIZE_M": bm,
++                    "GROUP_SIZE_M": 1,
++                    "SPLIT_K": 1,
++                    "num_warps": 4,
++                    "num_stages": 1,
++                }
++            return {
++                "BLOCK_SIZE_M": 16 if M <= 32 else (32 if M <= 128 else 64),
++                "BLOCK_SIZE_N": 64,
++                "BLOCK_SIZE_K": 32,
++                "GROUP_SIZE_M": 4 if (M // max(E, 1)) > 64 else 1,
++                "SPLIT_K": 1,
++                "num_warps": 4,
++                "num_stages": 1,
++            }
++
+     # num_stages can cause triton.runtime.errors.OutOfResources on ROCm.
+     num_stages_rocm = 2
+ 

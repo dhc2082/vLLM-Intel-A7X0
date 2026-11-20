@@ -1,0 +1,74 @@
+--- a/setup.py
++++ b/setup.py
+@@ -79,6 +79,25 @@
+     """Check if a build option env var is enabled (default ON)."""
+     val = os.environ.get(env_name, default).strip().upper()
+     return val not in ("0", "OFF", "FALSE", "NO")
++
++
++_TLA_DEPENDENT_OPTIONS = frozenset({
++    "BUILD_SYCL_TLA_KERNELS",
++    "FA2_KERNELS_ENABLED",
++    "GDN_KERNELS_ENABLED",
++    "MQA_LOGITS_KERNELS_ENABLED",
++    "MHC_KERNELS_ENABLED",
++})
++
++
++def _is_kernel_option_enabled(env_name: str, default: str = "ON") -> bool:
++    """Match CMakeLists.txt gating when XE2 and XE3P are both disabled (e.g. DG2)."""
++    if env_name in _TLA_DEPENDENT_OPTIONS:
++        xe2_on = _is_enabled("VLLM_XPU_ENABLE_XE2")
++        xe3p_on = _is_enabled("VLLM_XPU_ENABLE_XE3P", default="ON")
++        if not xe2_on and not xe3p_on and not _is_enabled("FORCE_DG2_TLA_BUILD", default="OFF"):
++            return False
++    return _is_enabled(env_name, default=default)
+ 
+ 
+ class CMakeExtension(Extension):
+@@ -192,13 +211,14 @@
+             "MOE_KERNELS_ENABLED",
+             "GDN_KERNELS_ENABLED",
+             "MQA_LOGITS_KERNELS_ENABLED",
++            "MHC_KERNELS_ENABLED",
+             "XPU_SPECIFIC_KERNELS_ENABLED",
+             "XPUMEM_ALLOCATOR_ENABLED",
+             "VLLM_XPU_ENABLE_ONEDNN",
+         ]
+         for opt in _kernel_options:
+             cmake_args.append('-D{}={}'.format(
+-                opt, "ON" if _is_enabled(opt) else "OFF"))
++                opt, "ON" if _is_kernel_option_enabled(opt) else "OFF"))
+ 
+         # XE3 (CRI/Xe3p) kernels are enabled by default, like XE2. Forward the
+         # toggle so users can still disable them explicitly.
+@@ -554,7 +574,7 @@
+ # Only include libraries whose cmake targets will actually be built, based on
+ # the architecture and TLA kernel options.
+ additional_libraries = {}
+-if _is_enabled("BUILD_SYCL_TLA_KERNELS"):
++if _is_kernel_option_enabled("BUILD_SYCL_TLA_KERNELS"):
+     if _is_enabled("VLLM_XPU_ENABLE_XE2"):
+         if _is_enabled("FA2_KERNELS_ENABLED"):
+             additional_libraries["attn_kernels_xe_2"] = "/csrc/xpu/attn/xe_2"
+@@ -579,15 +599,15 @@
+                 "/csrc/xpu/grouped_gemm/xe_3")
+ 
+ if _build_custom_ops():
+-    if _is_enabled("BASIC_KERNELS_ENABLED"):
++    if _is_kernel_option_enabled("BASIC_KERNELS_ENABLED"):
+         ext_modules.append(CMakeExtension(name="vllm_xpu_kernels._C"))
+-    if _is_enabled("FA2_KERNELS_ENABLED"):
++    if _is_kernel_option_enabled("FA2_KERNELS_ENABLED"):
+         ext_modules.append(CMakeExtension(name="vllm_xpu_kernels._vllm_fa2_C"))
+-    if _is_enabled("MOE_KERNELS_ENABLED"):
++    if _is_kernel_option_enabled("MOE_KERNELS_ENABLED"):
+         ext_modules.append(CMakeExtension(name="vllm_xpu_kernels._moe_C"))
+-    if _is_enabled("XPU_SPECIFIC_KERNELS_ENABLED"):
++    if _is_kernel_option_enabled("XPU_SPECIFIC_KERNELS_ENABLED"):
+         ext_modules.append(CMakeExtension(name="vllm_xpu_kernels._xpu_C"))
+-    if _is_enabled("XPUMEM_ALLOCATOR_ENABLED"):
++    if _is_kernel_option_enabled("XPUMEM_ALLOCATOR_ENABLED"):
+         ext_modules.append(
+             CMakeExtension(name="vllm_xpu_kernels.xpumem_allocator"))
+ 

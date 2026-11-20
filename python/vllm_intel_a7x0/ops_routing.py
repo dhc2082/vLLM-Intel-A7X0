@@ -23,6 +23,8 @@ def has_native_a7x0_kernels() -> bool:
             "esimd_gemv_fp16",
             "esimd_fused_add_rmsnorm",
             "paged_attn_decode",
+            "esimd_silu_and_mul",
+            "esimd_rotary_embedding",
         )
     )
 
@@ -266,6 +268,175 @@ def install_runtime_dispatch_fallbacks() -> None:
         logger.debug("Skipping runtime XPU Graph guard: %s", exc)
 
 
+    try:
+        import vllm.model_executor.layers.rotary_embedding.base as rope_base_mod
+
+        rope_cls = rope_base_mod.RotaryEmbeddingBase
+        if not getattr(rope_cls.forward_xpu, "_is_a7x0_wrapped", False):
+            orig_rope_xpu = rope_cls.forward_xpu
+
+            def _a7x0_rope_forward_xpu(
+                self,
+                positions: torch.Tensor,
+                query: torch.Tensor,
+                key: torch.Tensor | None = None,
+            ):
+                from vllm.platforms import current_platform
+
+                if getattr(current_platform, "is_xe_hpg", lambda: False)():
+                    rot_dim = int(getattr(self, "rotary_dim", self.head_size))
+                    cos_sin = self._match_cos_sin_cache_dtype(query)
+                    num_tokens = int(query.shape[0]) if query.ndim >= 1 else 0
+                    is_fp16 = query.dtype == torch.float16 and cos_sin.dtype == torch.float16
+                    if key is not None:
+                        is_fp16 = is_fp16 and (key.dtype == torch.float16)
+                    inner_contig = query.stride(-1) == 1 and (
+                        key is None or key.stride(-1) == 1
+                    )
+                    if (
+                        select_rotary_backend(
+                            num_tokens,
+                            rot_dim,
+                            int(self.head_size),
+                            is_fp16=is_fp16,
+                            is_contiguous=inner_contig and cos_sin.is_contiguous(),
+                        )
+                        == "a7x0_esimd_rope"
+                    ):
+                        torch.ops._a7x0_C.esimd_rotary_embedding(
+                            positions,
+                            query,
+                            key,
+                            int(self.head_size),
+                            cos_sin,
+                            bool(self.is_neox_style),
+                        )
+                        return query, key
+                return orig_rope_xpu(self, positions, query, key)
+
+            _a7x0_rope_forward_xpu._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            rope_cls.forward_xpu = _a7x0_rope_forward_xpu  # type: ignore[method-assign]
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime RoPE decode hook: %s", exc)
+
+
+def select_silu_and_mul_backend(
+    num_tokens: int,
+    hidden_d: int,
+    *,
+    is_fp16: bool = True,
+    is_contiguous: bool = True,
+) -> str:
+    """Choose SwiGLU (`silu_and_mul`) backend on Arc A7X0."""
+    use_esimd = os.environ.get("VLLM_A7X0_ESIMD_ACT_ROPE", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if (
+        use_esimd
+        and is_fp16
+        and is_contiguous
+        and 1 <= num_tokens <= 8
+        and hidden_d >= 16
+        and hasattr(torch.ops, "_a7x0_C")
+        and hasattr(torch.ops._a7x0_C, "esimd_silu_and_mul")
+    ):
+        return "a7x0_esimd_silu_mul"
+    return "native_silu_mul"
+
+
+def select_rotary_backend(
+    num_tokens: int,
+    rotary_dim: int,
+    head_size: int,
+    *,
+    is_fp16: bool = True,
+    is_contiguous: bool = True,
+) -> str:
+    """Choose Rotary Position Embedding backend on Arc A7X0 decode."""
+    use_esimd = os.environ.get("VLLM_A7X0_ESIMD_ACT_ROPE", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if (
+        use_esimd
+        and is_fp16
+        and is_contiguous
+        and 1 <= num_tokens <= 8
+        and rotary_dim >= 2
+        and rotary_dim <= min(head_size, 256)
+        and (rotary_dim % 2 == 0)
+        and hasattr(torch.ops, "_a7x0_C")
+        and hasattr(torch.ops._a7x0_C, "esimd_rotary_embedding")
+    ):
+        return "a7x0_esimd_rope"
+    return "native_rope"
+
+
+def a7x0_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
+    """Execute SwiGLU `silu(x[..., :d]) * x[..., d:]` using ESIMD when eligible."""
+    hidden_d = int(x.shape[-1]) // 2
+    num_tokens = int(x.numel()) // int(x.shape[-1]) if int(x.shape[-1]) > 0 else 0
+    if (
+        select_silu_and_mul_backend(
+            num_tokens,
+            hidden_d,
+            is_fp16=(x.dtype == torch.float16),
+            is_contiguous=x.is_contiguous(),
+        )
+        == "a7x0_esimd_silu_mul"
+    ):
+        out_shape = x.shape[:-1] + (hidden_d,)
+        out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+        return torch.ops._a7x0_C.esimd_silu_and_mul(x, out)
+
+    import torch.nn.functional as F
+
+    return F.silu(x[..., :hidden_d]) * x[..., hidden_d:]
+
+
+def register_silu_and_mul_oot_override() -> bool:
+    """Register OOT SiluAndMul override routing small-M decode FP16 ops to ESIMD."""
+    try:
+        from vllm.model_executor.custom_op import CustomOp, op_registry_oot
+        from vllm.model_executor.layers.activation import SiluAndMul
+    except Exception as exc:  # pragma: no cover - defensive import guard
+        logger.debug("Skipping SiluAndMul OOT registration: %s", exc)
+        return False
+
+    reg_name = "silu_and_mul"
+    if reg_name in op_registry_oot:
+        return True
+
+    @CustomOp.register_oot(name=reg_name)
+    class SiluAndMulA7X0(SiluAndMul):
+        """Dispatch small-M FP16 SwiGLU activation to native ESIMD kernel."""
+
+        def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
+            d = int(x.shape[-1]) // 2
+            num_tokens = int(x.numel()) // int(x.shape[-1]) if int(x.shape[-1]) > 0 else 0
+            if (
+                select_silu_and_mul_backend(
+                    num_tokens,
+                    d,
+                    is_fp16=(x.dtype == torch.float16),
+                    is_contiguous=x.is_contiguous(),
+                )
+                == "a7x0_esimd_silu_mul"
+            ):
+                out_shape = x.shape[:-1] + (d,)
+                out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+                return torch.ops._a7x0_C.esimd_silu_and_mul(x, out)
+            return super().forward_xpu(x)
+
+    logger.info_once("Arc A7X0: registered SiluAndMulA7X0 OOT ESIMD decode dispatcher.")
+    return True
+
+
 def register_rmsnorm_oot_override() -> bool:
     """Register OOT RMSNorm override routing small-M decode FP16 ops to ESIMD."""
     try:
@@ -343,5 +514,6 @@ def register_all_a7x0_ops() -> None:
 
     register_gdn_triton_override()
     register_rmsnorm_oot_override()
+    register_silu_and_mul_oot_override()
     install_runtime_dispatch_fallbacks()
     _ROUTING_REGISTERED = True

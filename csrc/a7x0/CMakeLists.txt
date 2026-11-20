@@ -16,10 +16,12 @@ set(A7X0_SYCL_SOURCES
     "esimd_gemv_fp16.sycl"
     "esimd_rmsnorm_a7x0.sycl"
     "sycl_paged_attn_a7x0.sycl"
+    "esimd_act_rope_a7x0.sycl"
     "esimd_int4_ops.cpp"
     "esimd_fp16_ops.cpp"
     "esimd_rmsnorm_ops.cpp"
     "sycl_paged_attn_ops.cpp"
+    "esimd_act_rope_ops.cpp"
     "torch_bindings.cpp")
 
 set_source_files_properties(
@@ -27,6 +29,7 @@ set_source_files_properties(
     "esimd_gemv_fp16.sycl"
     "esimd_rmsnorm_a7x0.sycl"
     "sycl_paged_attn_a7x0.sycl"
+    "esimd_act_rope_a7x0.sycl"
     PROPERTIES LANGUAGE CXX)
 
 python_add_library(_a7x0_C MODULE ${A7X0_SYCL_SOURCES})
