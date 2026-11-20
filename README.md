@@ -122,6 +122,8 @@ python3 -B benchmarks/bench_a7x0_kernels.py
 | `VLLM_A7X0_STRICT_BACKEND` | `0` | 设为 `1` 时对不受支持的 `FLASH_ATTN` 直接报错而非静默回退为 `TRITON_ATTN` |
 | `VLLM_A7X0_CPU_PLE` | `auto` | 超大未量化逐层词表（如官方 Gemma 4 E4B 5.25 GiB `embed_tokens_per_layer`）驻留主机内存开关：`auto` 在 8 GiB A750 上自动启用，`1` 强制开启，`0` 关闭 |
 | `VLLM_A7X0_CPU_PLE_DTYPE` | `auto` | 主机驻留 PLE 权重存储精度（`auto` 保留官方 checkpoint 的 `bfloat16` 权重并在查表后转回运行精度，或显式设为 `bf16`/`fp16`/`fp32`） |
+| `VLLM_A7X0_TRITON_PREFILL_CHUNK_Q` | `auto` | 长上下文因果 2D Prefill（如 32k Gemma 4 512-head 全局注意力）查询子分块上限：`auto` 按 `VLLM_A7X0_TRITON_PREFILL_WORK_BUDGET`（默认 `134217728`）自适应切分并由 `VLLM_A7X0_PREFILL_SYNC_PER_CHUNK=1` 逐块排空队列，防止 `i915` `Fence expiration time out` 卡死；设 `0` 可关闭 |
+| `VLLM_A7X0_I915_MAX_BATCHED_TOKENS` / `VLLM_A7X0_I915_ALLOW_ASYNC_SCHED` | `auto` / `0` | 检测到 Linux `i915` 长上下文部署时自动关闭重叠 `async_scheduling`（`max_model_len>=8192`）并在短 `ccs*` 超时下将非多模态 `max_num_batched_tokens` 钳位至 `512`（`max_model_len>=16384`），可显式设 `0` / `1` 覆盖 |
 | `VLLM_A7X0_GDN_MODE` | `xpu_triton` | Qwen GatedDeltaNet 注意力路由模式（`xpu_triton` 或 `cuda` fallback） |
 | `ZE_ENABLE_PCI_ID_ORDERING` / `ZE_AFFINITY_MASK` | `1` / 未设置 | 锁定 Level Zero PCI 设备序并可屏蔽集显（核显共存时推荐仅保留独显 ID） |
 | `CCL_ATL_TRANSPORT` / `CCL_ZE_ENABLE` / `CCL_ZE_IPC_EXCHANGE` | `ofi` / `1` / `sockets`(按需) | 多卡 oneCCL 传输与无 P2P 主板安全 IPC 开关 |

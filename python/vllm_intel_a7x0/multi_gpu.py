@@ -35,6 +35,8 @@ class PCIeDeviceHealth:
     rebar_enabled: bool
     link_speed: str = "unknown"
     link_width: str = "unknown"
+    preempt_timeout_ms: int | None = None
+    heartbeat_interval_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,55 @@ def _read_driver_name(dev_dir: Path) -> str:
     return "unknown"
 
 
+def _probe_i915_engine_timeouts(
+    dev_dir: Path, sysfs_root: str = "/sys"
+) -> tuple[int | None, int | None]:
+    """Read Linux i915 compute engine (ccs*/rcs*) preempt & heartbeat timeouts (ms)."""
+    card_dirs: list[Path] = []
+    drm_dir = dev_dir / "drm"
+    if drm_dir.is_dir():
+        for entry in sorted(drm_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("card") and entry.name[4:].isdigit():
+                card_dirs.append(entry)
+                class_card = Path(sysfs_root) / "class" / "drm" / entry.name
+                if class_card.is_dir():
+                    card_dirs.append(class_card)
+
+    def _collect(prefix: str) -> tuple[list[int], list[int]]:
+        preempt_vals: list[int] = []
+        hb_vals: list[int] = []
+        seen_paths: set[Path] = set()
+        for cdir in card_dirs:
+            eng_root = cdir / "engine"
+            if not eng_root.is_dir():
+                continue
+            for eng in sorted(eng_root.iterdir(), key=lambda p: p.name):
+                if not eng.name.startswith(prefix):
+                    continue
+                if eng in seen_paths:
+                    continue
+                seen_paths.add(eng)
+                p_txt = _read_sysfs_text(eng / "preempt_timeout_ms")
+                if p_txt is not None and p_txt.isdigit():
+                    preempt_vals.append(int(p_txt))
+                h_txt = _read_sysfs_text(eng / "heartbeat_interval_ms")
+                if h_txt is not None and h_txt.isdigit():
+                    hb_vals.append(int(h_txt))
+        return preempt_vals, hb_vals
+
+    preempt_vals, hb_vals = _collect("ccs")
+    if not preempt_vals and not hb_vals:
+        preempt_vals, hb_vals = _collect("rcs")
+
+    def _summarize(vals: list[int]) -> int | None:
+        if not vals:
+            return None
+        positives = [v for v in vals if v > 0]
+        return min(positives) if positives else 0
+
+    return _summarize(preempt_vals), _summarize(hb_vals)
+
+
 def _filter_pci_devices_by_affinity_mask(
     devices: list[PCIeDeviceHealth],
 ) -> list[PCIeDeviceHealth]:
@@ -117,8 +168,6 @@ def _filter_pci_devices_by_affinity_mask(
         return devices
 
     if any(":" in tok for tok in tokens):
-        wanted_bdfs = {tok.lower().split(".", 2)[:2] if tok.count(":") > 2 else tok.lower() for tok in tokens}
-        # Exact BDF strings (e.g. 0000:03:00.0)
         wanted_lower = {tok.lower() for tok in tokens}
         matched = [d for d in devices if d.pci_bdf.lower() in wanted_lower]
         return matched if matched else devices
@@ -140,7 +189,7 @@ def _filter_pci_devices_by_affinity_mask(
 
 
 def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
-    """Inspect Linux PCI sysfs for Arc A7X0 KMD (`xe`/`i915`) and ReBAR status."""
+    """Inspect Linux PCI sysfs for Arc A7X0 KMD (`xe`/`i915`), ReBAR, and i915 timeouts."""
     pci_root = Path(sysfs_root) / "bus" / "pci" / "devices"
     if not pci_root.is_dir():
         return PCIeReBARReport()
@@ -157,6 +206,12 @@ def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
         driver = _read_driver_name(entry)
         speed = _read_sysfs_text(entry / "current_link_speed") or "unknown"
         width = _read_sysfs_text(entry / "current_link_width") or "unknown"
+        preempt_ms: int | None = None
+        hb_ms: int | None = None
+        if driver == "i915":
+            preempt_ms, hb_ms = _probe_i915_engine_timeouts(
+                entry, sysfs_root=sysfs_root
+            )
         all_found.append(
             PCIeDeviceHealth(
                 pci_bdf=entry.name,
@@ -167,6 +222,8 @@ def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
                 rebar_enabled=rebar_ok,
                 link_speed=speed,
                 link_width=width,
+                preempt_timeout_ms=preempt_ms,
+                heartbeat_interval_ms=hb_ms,
             )
         )
 
@@ -190,6 +247,18 @@ def probe_pcie_rebar_and_driver(sysfs_root: str = "/sys") -> PCIeReBARReport:
                 f"PCIe {d.pci_bdf} ({d.sku_hint}) is running at x{d.link_width} link width "
                 f"({d.link_speed}); multi-GPU AllReduce / PP transfers may be bandwidth-limited."
             )
+        if d.kernel_driver == "i915":
+            short_preempt = d.preempt_timeout_ms is not None and 0 < d.preempt_timeout_ms < 5000
+            short_hb = d.heartbeat_interval_ms is not None and 0 < d.heartbeat_interval_ms < 5000
+            if short_preempt or short_hb:
+                warnings.append(
+                    f"PCIe {d.pci_bdf} ({d.sku_hint}) i915 compute engine has short timeouts "
+                    f"(preempt_timeout_ms={d.preempt_timeout_ms}, "
+                    f"heartbeat_interval_ms={d.heartbeat_interval_ms}); long-context prefill "
+                    "(e.g. 32k Gemma 4) can trigger i915 'Fence expiration time out' stalls. "
+                    "Switch to Intel 'xe' KMD or raise/disable ccs* preempt_timeout_ms & "
+                    "heartbeat_interval_ms (DG2 Triton query sub-chunking also mitigates this)."
+                )
 
     if "i915" in drivers:
         warnings.append(

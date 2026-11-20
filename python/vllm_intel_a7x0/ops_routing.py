@@ -959,6 +959,7 @@ def install_triton_dg2_slm_guard() -> bool:
         DG2_MAX_SLM_BYTES,
         estimate_triton_unified_attn_slm_bytes,
         get_dg2_triton_attn_config,
+        maybe_run_dg2_chunked_unified_attention,
     )
 
     def _is_dg2_runtime() -> bool:
@@ -1053,6 +1054,113 @@ def install_triton_dg2_slm_guard() -> bool:
                 return getattr(self._target, name)
 
         tua_mod.kernel_unified_attention = _DG2TritonKernelProxy(orig_kernel)  # type: ignore[attr-defined]
+
+    orig_unified = getattr(tua_mod, "unified_attention", None)
+    if callable(orig_unified) and not getattr(orig_unified, "_is_a7x0_wrapped", False):
+        import inspect
+        import threading
+
+        _tls = threading.local()
+        try:
+            _sig = inspect.signature(orig_unified)
+        except Exception:
+            _sig = None
+
+        def _a7x0_unified_attention(*args: Any, **kwargs: Any):
+            if _is_dg2_runtime() and not getattr(_tls, "in_subchunk", False):
+                bound_args: dict[str, Any] | None = None
+                if _sig is not None:
+                    try:
+                        b = _sig.bind(*args, **kwargs)
+                        b.apply_defaults()
+                        bound_args = dict(b.arguments)
+                    except Exception:
+                        bound_args = None
+                elif not args:
+                    bound_args = dict(kwargs)
+
+                if bound_args is not None and all(
+                    key in bound_args
+                    for key in (
+                        "q",
+                        "k",
+                        "v",
+                        "out",
+                        "cu_seqlens_q",
+                        "max_seqlen_q",
+                        "seqused_k",
+                        "max_seqlen_k",
+                        "window_size",
+                        "block_table",
+                        "causal",
+                    )
+                ):
+                    extra = {
+                        k_name: v_val
+                        for k_name, v_val in bound_args.items()
+                        if k_name
+                        not in (
+                            "q",
+                            "k",
+                            "v",
+                            "out",
+                            "cu_seqlens_q",
+                            "max_seqlen_q",
+                            "seqused_k",
+                            "max_seqlen_k",
+                            "window_size",
+                            "block_table",
+                            "causal",
+                            "q_descale",
+                            "k_descale",
+                            "v_descale",
+                            "qq_bias",
+                            "mm_prefix_range",
+                            "rswa_prefix_lens",
+                            "rswa_window",
+                            "chunk_lookback",
+                        )
+                    }
+                    _tls.in_subchunk = True
+                    try:
+                        handled = maybe_run_dg2_chunked_unified_attention(
+                            orig_unified,
+                            q=bound_args["q"],
+                            k=bound_args["k"],
+                            v=bound_args["v"],
+                            out=bound_args["out"],
+                            cu_seqlens_q=bound_args["cu_seqlens_q"],
+                            max_seqlen_q=bound_args["max_seqlen_q"],
+                            seqused_k=bound_args["seqused_k"],
+                            max_seqlen_k=bound_args["max_seqlen_k"],
+                            window_size=bound_args["window_size"],
+                            block_table=bound_args["block_table"],
+                            causal=bound_args["causal"],
+                            q_descale=bound_args.get("q_descale"),
+                            k_descale=bound_args.get("k_descale"),
+                            v_descale=bound_args.get("v_descale"),
+                            qq_bias=bound_args.get("qq_bias"),
+                            mm_prefix_range=bound_args.get("mm_prefix_range"),
+                            rswa_prefix_lens=bound_args.get("rswa_prefix_lens"),
+                            rswa_window=bound_args.get("rswa_window"),
+                            chunk_lookback=bound_args.get("chunk_lookback", -1),
+                            extra_kwargs=extra,
+                        )
+                        if handled:
+                            return None
+                    finally:
+                        _tls.in_subchunk = False
+            return orig_unified(*args, **kwargs)
+
+        _a7x0_unified_attention._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+        tua_mod.unified_attention = _a7x0_unified_attention  # type: ignore[attr-defined]
+        try:
+            import vllm.v1.attention.backends.triton_attn as triton_attn_mod
+
+            if getattr(triton_attn_mod, "unified_attention", None) is orig_unified:
+                triton_attn_mod.unified_attention = _a7x0_unified_attention  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
     return True
 

@@ -116,6 +116,8 @@ def diagnose_a7x0_environment(sysfs_root: str = "/sys") -> dict[str, Any]:
                 "lmem_bar_gib": round(p.lmem_bar_bytes / (1024**3), 2),
                 "rebar_enabled": p.rebar_enabled,
                 "link": f"{p.link_speed} x{p.link_width}",
+                "preempt_timeout_ms": p.preempt_timeout_ms,
+                "heartbeat_interval_ms": p.heartbeat_interval_ms,
             }
             for p in pci_health.devices
         ],
@@ -131,6 +133,13 @@ def diagnose_a7x0_environment(sysfs_root: str = "/sys") -> dict[str, Any]:
             ),
             "VLLM_A7X0_ENABLE_XPU_GRAPH": os.environ.get(
                 "VLLM_A7X0_ENABLE_XPU_GRAPH", "<auto->0>"
+            ),
+            "VLLM_A7X0_CPU_PLE": os.environ.get("VLLM_A7X0_CPU_PLE", "<auto>"),
+            "VLLM_A7X0_TRITON_PREFILL_CHUNK_Q": os.environ.get(
+                "VLLM_A7X0_TRITON_PREFILL_CHUNK_Q", "<auto>"
+            ),
+            "VLLM_A7X0_I915_MAX_BATCHED_TOKENS": os.environ.get(
+                "VLLM_A7X0_I915_MAX_BATCHED_TOKENS", "<auto>"
             ),
             "VLLM_PP_LAYER_PARTITION": os.environ.get(
                 "VLLM_PP_LAYER_PARTITION", "<auto-on-mixed-pp>"
@@ -177,10 +186,16 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     if report.get("pcie_devices"):
         lines.append("PCIe / KMD Devices:")
         for p in report["pcie_devices"]:
+            timeout_note = ""
+            if p.get("preempt_timeout_ms") is not None or p.get("heartbeat_interval_ms") is not None:
+                timeout_note = (
+                    f" | preempt={p.get('preempt_timeout_ms')}ms"
+                    f" hb={p.get('heartbeat_interval_ms')}ms"
+                )
             lines.append(
                 f"  - {p['bdf']} | {p['sku_hint']} ({p['device_id']}) | "
                 f"driver={p['driver']} | BAR2={p['lmem_bar_gib']} GiB | "
-                f"rebar={p['rebar_enabled']} | {p['link']}"
+                f"rebar={p['rebar_enabled']} | {p['link']}{timeout_note}"
             )
     if report.get("pp_partition_examples"):
         ex = ", ".join(

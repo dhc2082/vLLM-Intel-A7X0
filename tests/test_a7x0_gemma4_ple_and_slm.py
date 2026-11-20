@@ -16,14 +16,56 @@ from _mock_env import FakeXPUProps, install_mock_torch_and_vllm, isolated_os_env
 
 
 class _FakeTensor:
-    def __init__(self, shape: tuple[int, ...], dtype: Any, device: str = "cpu") -> None:
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        dtype: Any,
+        device: str = "cpu",
+        values: list[int] | None = None,
+        slice_offset: int = 0,
+    ) -> None:
         self.shape = tuple(shape)
         self.dtype = dtype
         self.device = types.SimpleNamespace(type=device.split(":")[0], _raw=device)
         self.data = self
+        self._values = list(values) if values is not None else None
+        self.slice_offset = slice_offset
+
+    def __len__(self) -> int:
+        return self.shape[0] if self.shape else 0
+
+    def __getitem__(self, key: Any) -> "_FakeTensor":
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.shape[0])
+            assert step == 1
+            new_shape = (max(0, stop - start),) + self.shape[1:]
+            new_vals = self._values[start:stop] if self._values is not None else None
+            return _FakeTensor(
+                new_shape,
+                self.dtype,
+                self.device._raw,
+                values=new_vals,
+                slice_offset=self.slice_offset + start,
+            )
+        raise TypeError(f"Unsupported index {key!r}")
+
+    def __sub__(self, other: int) -> "_FakeTensor":
+        new_vals = (
+            [v - int(other) for v in self._values]
+            if self._values is not None
+            else None
+        )
+        return _FakeTensor(
+            self.shape, self.dtype, self.device._raw, values=new_vals
+        )
+
+    def tolist(self) -> list[int]:
+        if self._values is None:
+            return [0] * (self.shape[0] if self.shape else 0)
+        return list(self._values)
 
     def long(self) -> "_FakeTensor":
-        return _FakeTensor(self.shape, "torch.int64", self.device._raw)
+        return _FakeTensor(self.shape, "torch.int64", self.device._raw, self._values)
 
     def to(self, device: Any = None, dtype: Any = None, non_blocking: bool = False) -> "_FakeTensor":
         del non_blocking
@@ -33,7 +75,7 @@ class _FakeTensor:
             else self.device._raw
         )
         new_dtype = dtype if dtype is not None else self.dtype
-        return _FakeTensor(self.shape, new_dtype, new_dev)
+        return _FakeTensor(self.shape, new_dtype, new_dev, self._values, self.slice_offset)
 
     def element_size(self) -> int:
         s = str(self.dtype).lower()
@@ -485,6 +527,425 @@ class TestGemma4HostPLEAndTritonSLM(unittest.TestCase):
                 sys.modules.pop(ops_pkg_name, None)
             else:
                 sys.modules[ops_pkg_name] = saved_ops_pkg
+
+    def test_dg2_long_prefill_query_subchunking_and_sync_issue13(self) -> None:
+        a750 = [
+            FakeXPUProps(
+                name="Intel(R) Arc(TM) A750 Graphics",
+                total_memory=int(7.94 * 1024**3),
+                max_compute_units=448,
+            )
+        ]
+        install_mock_torch_and_vllm(a750)
+        import torch
+        from vllm_intel_a7x0.ops_routing import install_triton_dg2_slm_guard
+        from vllm_intel_a7x0.platform import ArcA7X0Platform
+        from vllm_intel_a7x0.triton_a7x0_config import (
+            get_dg2_prefill_query_chunk_size,
+            maybe_run_dg2_chunked_unified_attention,
+        )
+
+        # 1) Chunk sizing policy across Gemma 4 local vs global layers & decode
+        with isolated_os_environ(
+            clear_keys=(
+                "VLLM_A7X0_TRITON_PREFILL_CHUNK_Q",
+                "VLLM_A7X0_TRITON_PREFILL_WORK_BUDGET",
+                "VLLM_A7X0_PREFILL_SYNC_PER_CHUNK",
+            )
+        ):
+            # Sliding-window local layers (head=256, window=512, chunk=1024) stay unsplit
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(
+                    256, max_seqlen_q=1024, max_seqlen_k=32256, sliding_window=512, block_q=4
+                ),
+                1024,
+            )
+            # Short global prompts stay unsplit
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(
+                    512, max_seqlen_q=128, max_seqlen_k=128, sliding_window=0, block_q=4
+                ),
+                128,
+            )
+            # Decode never splits
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(
+                    512, max_seqlen_q=1, max_seqlen_k=32256, sliding_window=0, block_q=4
+                ),
+                1,
+            )
+            # Gemma 4 global 512-head at 32k with chunk=1024 -> 32-token safe waves
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(
+                    512, max_seqlen_q=1024, max_seqlen_k=32256, sliding_window=0, block_q=4
+                ),
+                32,
+            )
+            # Gemma 4 global 512-head at 4k -> 64-token waves
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(
+                    512, max_seqlen_q=1024, max_seqlen_k=4096, sliding_window=0, block_q=4
+                ),
+                64,
+            )
+
+        with isolated_os_environ({"VLLM_A7X0_TRITON_PREFILL_CHUNK_Q": "0"}):
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(512, 1024, 32256, 0, block_q=4), 1024
+            )
+        with isolated_os_environ({"VLLM_A7X0_TRITON_PREFILL_CHUNK_Q": "128"}):
+            self.assertEqual(
+                get_dg2_prefill_query_chunk_size(512, 1024, 32256, 0, block_q=4), 128
+            )
+
+        # 2) Exact single-seq & multi-seq sub-chunking + XPU queue drain + stock wrapper
+        orig_tensor = getattr(torch, "tensor", None)
+        orig_sync = getattr(torch.xpu, "synchronize", None)
+        sync_calls = 0
+
+        def _fake_tensor(data: list[int], dtype: Any = None, device: Any = "cpu") -> _FakeTensor:
+            dev_str = getattr(device, "_raw", str(device))
+            return _FakeTensor((len(data),), dtype or torch.int32, dev_str, values=list(data))
+
+        def _fake_sync() -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+
+        torch.tensor = _fake_tensor
+        torch.xpu.synchronize = _fake_sync
+        import vllm.platforms as platforms_pkg
+
+        saved_platform = platforms_pkg.current_platform
+        platforms_pkg.current_platform = ArcA7X0Platform()
+        ops_pkg_name = "vllm.v1.attention.ops"
+        tua_name = "vllm.v1.attention.ops.triton_unified_attention"
+        ta_name = "vllm.v1.attention.backends.triton_attn"
+        saved_ops_pkg = sys.modules.get(ops_pkg_name)
+        saved_tua = sys.modules.get(tua_name)
+        saved_ta_ua = getattr(sys.modules.get(ta_name), "unified_attention", None)
+        try:
+            with isolated_os_environ(
+                clear_keys=(
+                    "VLLM_A7X0_TRITON_PREFILL_CHUNK_Q",
+                    "VLLM_A7X0_TRITON_PREFILL_WORK_BUDGET",
+                    "VLLM_A7X0_PREFILL_SYNC_PER_CHUNK",
+                )
+            ):
+                # Single-sequence Issue #13 shape: chunk=1024 at 32,256 total KV tokens
+                calls: list[dict[str, Any]] = []
+
+                def _record_attn(**kwargs: Any) -> None:
+                    calls.append(kwargs)
+
+                q = _FakeTensor((1024, 8, 512), torch.float16, "xpu:0")
+                k = _FakeTensor((2048, 16, 2, 512), torch.float16, "xpu:0")
+                v = _FakeTensor((2048, 16, 2, 512), torch.float16, "xpu:0")
+                out = _FakeTensor((1024, 8, 512), torch.float16, "xpu:0")
+                cu_q = _FakeTensor((2,), torch.int32, "xpu:0", values=[0, 1024])
+                seq_k = _FakeTensor((1,), torch.int32, "xpu:0", values=[32256])
+                bt = _FakeTensor((1, 2048), torch.int32, "xpu:0")
+
+                handled = maybe_run_dg2_chunked_unified_attention(
+                    _record_attn,
+                    q=q,
+                    k=k,
+                    v=v,
+                    out=out,
+                    cu_seqlens_q=cu_q,
+                    max_seqlen_q=1024,
+                    seqused_k=seq_k,
+                    max_seqlen_k=32256,
+                    window_size=(-1, -1),
+                    block_table=bt,
+                    causal=True,
+                    q_descale=None,
+                    k_descale=None,
+                    v_descale=None,
+                    extra_kwargs={"softmax_scale": 0.044, "seq_threshold_3D": 128},
+                )
+                self.assertTrue(handled)
+                self.assertEqual(len(calls), 32)
+                self.assertEqual(sync_calls, 32)
+                # First sub-chunk attends context 31232..31263 (seqused_k=31264, len=32)
+                self.assertEqual(calls[0]["q"].slice_offset, 0)
+                self.assertEqual(calls[0]["q"].shape[0], 32)
+                self.assertEqual(calls[0]["out"].slice_offset, 0)
+                self.assertEqual(calls[0]["seqused_k"].tolist(), [31264])
+                self.assertEqual(calls[0]["cu_seqlens_q"].tolist(), [0, 32])
+                self.assertIsNone(calls[0]["seq_threshold_3D"])
+                # Last sub-chunk attends up to 32256
+                self.assertEqual(calls[-1]["q"].slice_offset, 992)
+                self.assertEqual(calls[-1]["out"].slice_offset, 992)
+                self.assertEqual(calls[-1]["seqused_k"].tolist(), [32256])
+
+                # Multi-sequence mixed batch: seq0 prefill(1024, k=16384) + seq1 decode(1, k=2048)
+                multi_calls: list[dict[str, Any]] = []
+                q_m = _FakeTensor((1025, 8, 512), torch.float16, "xpu:0")
+                out_m = _FakeTensor((1025, 8, 512), torch.float16, "xpu:0")
+                cu_m = _FakeTensor((3,), torch.int32, "xpu:0", values=[0, 1024, 1025])
+                sk_m = _FakeTensor((2,), torch.int32, "xpu:0", values=[16384, 2048])
+                bt_m = _FakeTensor((2, 1024), torch.int32, "xpu:0")
+                kd_m = _FakeTensor((2, 2), torch.float32, "xpu:0")
+                sync_calls = 0
+                handled_m = maybe_run_dg2_chunked_unified_attention(
+                    lambda **kw: multi_calls.append(kw),
+                    q=q_m,
+                    k=k,
+                    v=v,
+                    out=out_m,
+                    cu_seqlens_q=cu_m,
+                    max_seqlen_q=1024,
+                    seqused_k=sk_m,
+                    max_seqlen_k=16384,
+                    window_size=(-1, -1),
+                    block_table=bt_m,
+                    causal=True,
+                    q_descale=None,
+                    k_descale=kd_m,
+                    v_descale=kd_m,
+                )
+                self.assertTrue(handled_m)
+                # 32 chunks for seq0 + 1 unsplit decode for seq1
+                self.assertEqual(len(multi_calls), 33)
+                self.assertEqual(multi_calls[0]["block_table"].slice_offset, 0)
+                self.assertEqual(multi_calls[0]["k_descale"].slice_offset, 0)
+                self.assertEqual(multi_calls[-1]["q"].slice_offset, 1024)
+                self.assertEqual(multi_calls[-1]["q"].shape[0], 1)
+                self.assertEqual(multi_calls[-1]["seqused_k"].tolist(), [2048])
+                self.assertEqual(multi_calls[-1]["block_table"].slice_offset, 1)
+                self.assertEqual(multi_calls[-1]["k_descale"].slice_offset, 1)
+
+                # Stock/unpatched unified_attention wrapper also rebinds triton_attn.unified_attention
+                stock_calls: list[dict[str, Any]] = []
+
+                def _fake_stock_unified_attention(
+                    q,
+                    k,
+                    v,
+                    out,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    seqused_k,
+                    max_seqlen_k,
+                    softmax_scale,
+                    causal,
+                    window_size,
+                    block_table,
+                    softcap=0,
+                    q_descale=None,
+                    k_descale=None,
+                    v_descale=None,
+                    seq_threshold_3D=None,
+                    qq_bias=None,
+                    mm_prefix_range=None,
+                    rswa_prefix_lens=None,
+                    rswa_window=None,
+                    chunk_lookback=-1,
+                ):
+                    stock_calls.append(
+                        {"max_seqlen_q": max_seqlen_q, "seqused_k": seqused_k.tolist()}
+                    )
+
+                fake_ops_pkg = types.ModuleType(ops_pkg_name)
+                fake_tua = types.ModuleType(tua_name)
+                fake_tua.unified_attention = _fake_stock_unified_attention
+                fake_ops_pkg.triton_unified_attention = fake_tua
+                sys.modules[ops_pkg_name] = fake_ops_pkg
+                sys.modules[tua_name] = fake_tua
+                ta_mod = sys.modules[ta_name]
+                ta_mod.unified_attention = _fake_stock_unified_attention
+
+                self.assertTrue(install_triton_dg2_slm_guard())
+                self.assertIs(ta_mod.unified_attention, fake_tua.unified_attention)
+                ta_mod.unified_attention(
+                    q=q,
+                    k=k,
+                    v=v,
+                    out=out,
+                    cu_seqlens_q=cu_q,
+                    max_seqlen_q=1024,
+                    seqused_k=seq_k,
+                    max_seqlen_k=32256,
+                    softmax_scale=0.044,
+                    causal=True,
+                    window_size=(-1, -1),
+                    block_table=bt,
+                )
+                self.assertEqual(len(stock_calls), 32)
+                self.assertEqual(stock_calls[0]["max_seqlen_q"], 32)
+                self.assertEqual(stock_calls[-1]["seqused_k"], [32256])
+        finally:
+            if orig_tensor is None:
+                delattr(torch, "tensor")
+            else:
+                torch.tensor = orig_tensor
+            if orig_sync is None:
+                if hasattr(torch.xpu, "synchronize"):
+                    delattr(torch.xpu, "synchronize")
+            else:
+                torch.xpu.synchronize = orig_sync
+            platforms_pkg.current_platform = saved_platform
+            if saved_tua is None:
+                sys.modules.pop(tua_name, None)
+            else:
+                sys.modules[tua_name] = saved_tua
+            if saved_ops_pkg is None:
+                sys.modules.pop(ops_pkg_name, None)
+            else:
+                sys.modules[ops_pkg_name] = saved_ops_pkg
+            if ta_name in sys.modules:
+                if saved_ta_ua is None and hasattr(sys.modules[ta_name], "unified_attention"):
+                    delattr(sys.modules[ta_name], "unified_attention")
+                elif saved_ta_ua is not None:
+                    sys.modules[ta_name].unified_attention = saved_ta_ua
+
+    def test_i915_engine_timeout_probe_and_scheduler_guards_issue13(self) -> None:
+        import os
+        import tempfile
+
+        a750 = [
+            FakeXPUProps(
+                name="Intel(R) Arc(TM) A750 Graphics",
+                total_memory=int(7.94 * 1024**3),
+                max_compute_units=448,
+            )
+        ]
+        install_mock_torch_and_vllm(a750)
+        from vllm_intel_a7x0.multi_gpu import (
+            PCIeDeviceHealth,
+            PCIeReBARReport,
+            probe_pcie_rebar_and_driver,
+        )
+        from vllm_intel_a7x0.platform import ArcA7X0Platform
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sys_root = Path(tmpdir)
+            dev_dir = sys_root / "bus" / "pci" / "devices" / "0000:03:00.0"
+            dev_dir.mkdir(parents=True)
+            (dev_dir / "vendor").write_text("0x8086\n", encoding="utf-8")
+            (dev_dir / "device").write_text("0x56a1\n", encoding="utf-8")
+            (dev_dir / "resource").write_text(
+                "0x0000000000000000 0x0000000000ffffff 0x0000000000040200\n"
+                "0x0000000000000000 0x0000000000000000 0x0000000000000000\n"
+                "0x0000004000000000 0x00000041ffffffff 0x000000000014220c\n",
+                encoding="utf-8",
+            )
+            drv_target = sys_root / "bus" / "pci" / "drivers" / "i915"
+            drv_target.mkdir(parents=True)
+            os.symlink(str(drv_target), str(dev_dir / "driver"))
+            ccs0 = dev_dir / "drm" / "card0" / "engine" / "ccs0"
+            ccs0.mkdir(parents=True)
+            (ccs0 / "preempt_timeout_ms").write_text("640\n", encoding="utf-8")
+            (ccs0 / "heartbeat_interval_ms").write_text("2500\n", encoding="utf-8")
+
+            report = probe_pcie_rebar_and_driver(sysfs_root=str(sys_root))
+            self.assertEqual(len(report.devices), 1)
+            self.assertEqual(report.devices[0].preempt_timeout_ms, 640)
+            self.assertEqual(report.devices[0].heartbeat_interval_ms, 2500)
+            self.assertTrue(
+                any("Fence expiration time out" in w for w in report.warnings)
+            )
+
+            # Issue #13 launch config on i915: disables async_scheduling and caps 1024 -> 512
+            with isolated_os_environ(
+                clear_keys=(
+                    "VLLM_A7X0_I915_ALLOW_ASYNC_SCHED",
+                    "VLLM_A7X0_I915_MAX_BATCHED_TOKENS",
+                )
+            ):
+                cfg = types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(max_model_len=32768),
+                    scheduler_config=types.SimpleNamespace(
+                        max_model_len=32768,
+                        max_num_batched_tokens=1024,
+                        max_num_encoder_input_tokens=1024,
+                        encoder_cache_size=1024,
+                        max_num_seqs=10,
+                        enable_chunked_prefill=True,
+                        is_multimodal_model=False,
+                        async_scheduling=True,
+                    ),
+                )
+                ArcA7X0Platform._apply_i915_long_prefill_guards(cfg, report)
+                self.assertFalse(cfg.scheduler_config.async_scheduling)
+                self.assertEqual(cfg.scheduler_config.max_num_batched_tokens, 512)
+                self.assertEqual(cfg.scheduler_config.max_num_encoder_input_tokens, 512)
+                self.assertEqual(cfg.scheduler_config.encoder_cache_size, 512)
+
+                # Multimodal model keeps max_num_batched_tokens untouched
+                cfg_mm = types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(max_model_len=32768),
+                    scheduler_config=types.SimpleNamespace(
+                        max_model_len=32768,
+                        max_num_batched_tokens=1024,
+                        max_num_seqs=10,
+                        enable_chunked_prefill=True,
+                        is_multimodal_model=True,
+                        async_scheduling=True,
+                    ),
+                )
+                ArcA7X0Platform._apply_i915_long_prefill_guards(cfg_mm, report)
+                self.assertFalse(cfg_mm.scheduler_config.async_scheduling)
+                self.assertEqual(cfg_mm.scheduler_config.max_num_batched_tokens, 1024)
+
+            # Explicit env opt-outs preserve user values
+            with isolated_os_environ(
+                {
+                    "VLLM_A7X0_I915_ALLOW_ASYNC_SCHED": "1",
+                    "VLLM_A7X0_I915_MAX_BATCHED_TOKENS": "0",
+                }
+            ):
+                cfg_opt = types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(max_model_len=32768),
+                    scheduler_config=types.SimpleNamespace(
+                        max_model_len=32768,
+                        max_num_batched_tokens=1024,
+                        max_num_seqs=10,
+                        enable_chunked_prefill=True,
+                        is_multimodal_model=False,
+                        async_scheduling=True,
+                    ),
+                )
+                ArcA7X0Platform._apply_i915_long_prefill_guards(cfg_opt, report)
+                self.assertTrue(cfg_opt.scheduler_config.async_scheduling)
+                self.assertEqual(cfg_opt.scheduler_config.max_num_batched_tokens, 1024)
+
+            # Intel 'xe' KMD leaves async_scheduling and max_num_batched_tokens untouched
+            xe_report = PCIeReBARReport(
+                devices=[
+                    PCIeDeviceHealth(
+                        pci_bdf="0000:03:00.0",
+                        device_id="0x56a1",
+                        sku_hint="Arc A750",
+                        kernel_driver="xe",
+                        lmem_bar_bytes=8 * (1024**3),
+                        rebar_enabled=True,
+                    )
+                ],
+                all_rebar_enabled=True,
+                drivers=("xe",),
+                warnings=[],
+            )
+            with isolated_os_environ(
+                clear_keys=(
+                    "VLLM_A7X0_I915_ALLOW_ASYNC_SCHED",
+                    "VLLM_A7X0_I915_MAX_BATCHED_TOKENS",
+                )
+            ):
+                cfg_xe = types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(max_model_len=32768),
+                    scheduler_config=types.SimpleNamespace(
+                        max_model_len=32768,
+                        max_num_batched_tokens=1024,
+                        max_num_seqs=10,
+                        enable_chunked_prefill=True,
+                        is_multimodal_model=False,
+                        async_scheduling=True,
+                    ),
+                )
+                ArcA7X0Platform._apply_i915_long_prefill_guards(cfg_xe, xe_report)
+                self.assertTrue(cfg_xe.scheduler_config.async_scheduling)
+                self.assertEqual(cfg_xe.scheduler_config.max_num_batched_tokens, 1024)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,17 @@ if [[ -d /sys/bus/pci/devices ]]; then
       link_spd="$(cat "$dev/current_link_speed" 2>/dev/null || echo unknown)"
       link_wid="$(cat "$dev/current_link_width" 2>/dev/null || echo unknown)"
       echo "[OK] Found Arc DG2 GPU $bdf (id=$devid, kmd=$drv, pcie=${link_spd} x${link_wid})"
+      if [[ "$drv" == "i915" ]]; then
+        for ccs in "$dev"/drm/card*/engine/ccs*; do
+          [[ -d "$ccs" ]] || continue
+          p_ms="$(cat "$ccs/preempt_timeout_ms" 2>/dev/null || echo unknown)"
+          h_ms="$(cat "$ccs/heartbeat_interval_ms" 2>/dev/null || echo unknown)"
+          echo "     i915 $(basename "$ccs"): preempt_timeout_ms=${p_ms}, heartbeat_interval_ms=${h_ms}"
+          if [[ "$p_ms" =~ ^[0-9]+$ && "$p_ms" -gt 0 && "$p_ms" -lt 5000 ]]; then
+            echo "     [WARN] Short i915 preempt_timeout_ms (${p_ms}ms) can trigger fence timeouts on 32k prefill; consider switching to 'xe' KMD or raising ccs* timeouts."
+          fi
+        done
+      fi
     fi
   done
 fi

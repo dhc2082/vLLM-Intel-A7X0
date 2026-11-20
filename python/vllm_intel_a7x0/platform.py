@@ -266,6 +266,11 @@ class ArcA7X0Platform(XPUPlatform):
         "VLLM_A7X0_STRICT_BACKEND",
         "VLLM_A7X0_CPU_PLE",
         "VLLM_A7X0_CPU_PLE_DTYPE",
+        "VLLM_A7X0_TRITON_PREFILL_WORK_BUDGET",
+        "VLLM_A7X0_TRITON_PREFILL_CHUNK_Q",
+        "VLLM_A7X0_PREFILL_SYNC_PER_CHUNK",
+        "VLLM_A7X0_I915_MAX_BATCHED_TOKENS",
+        "VLLM_A7X0_I915_ALLOW_ASYNC_SCHED",
     ]
 
     def __init__(self) -> None:
@@ -654,15 +659,16 @@ class ArcA7X0Platform(XPUPlatform):
             resolve_model_num_hidden_layers,
         )
 
+        pci_health = probe_pcie_rebar_and_driver()
+        for pci_warn in pci_health.warnings:
+            logger.warning_once("%s", pci_warn)
+
         parallel_config = getattr(vllm_config, "parallel_config", None)
         if parallel_config is not None:
             world_size = getattr(parallel_config, "world_size", 1)
             tp_size = getattr(parallel_config, "tensor_parallel_size", 1)
             pp_size = getattr(parallel_config, "pipeline_parallel_size", 1)
             if world_size > 1:
-                pci_health = probe_pcie_rebar_and_driver()
-                for pci_warn in pci_health.warnings:
-                    logger.warning_once("%s", pci_warn)
                 configure_oneccl_for_a7x0(
                     world_size, pci_health=pci_health, apply_env=True
                 )
@@ -706,6 +712,8 @@ class ArcA7X0Platform(XPUPlatform):
                         num_layers,
                     )
 
+        cls._apply_i915_long_prefill_guards(vllm_config, pci_health)
+
         super().check_and_update_config(vllm_config)
 
         # Optional opt-in to enable ESIMD RMSNorm / SiluAndMul OOT ops under Inductor
@@ -743,6 +751,114 @@ class ArcA7X0Platform(XPUPlatform):
                 compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             except Exception:
                 compilation_config.cudagraph_mode = 0
+
+    @classmethod
+    def _apply_i915_long_prefill_guards(
+        cls, vllm_config: "VllmConfig", pci_health: Any
+    ) -> None:
+        """Guard long-context prefill on Linux i915 against ccs0 fence timeouts (Issue #13).
+
+        On Intel Arc A7X0 running Linux ``i915`` (default ``preempt_timeout_ms=640``,
+        ``heartbeat_interval_ms=2500``), overlapping async-scheduled 1024+ token
+        prefill steps at 16k–32k context can saturate ``ccs0`` and trigger
+        ``Fence expiration time out i915-...:VLLM::EngineCor`` stalls.
+        """
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        if scheduler_config is None:
+            return
+
+        drivers = getattr(pci_health, "drivers", ()) or ()
+        is_i915 = "i915" in drivers
+
+        model_config = getattr(vllm_config, "model_config", None)
+        max_model_len = getattr(model_config, "max_model_len", None)
+        if not isinstance(max_model_len, int) or max_model_len <= 0:
+            max_model_len = getattr(scheduler_config, "max_model_len", 0) or 0
+
+        # 1) Prevent overlapping async prefill chunks from piling up in the i915 ring.
+        if (
+            is_i915
+            and max_model_len >= 8192
+            and not _env_flag("VLLM_A7X0_I915_ALLOW_ASYNC_SCHED", default="0")
+        ):
+            cur_async = getattr(scheduler_config, "async_scheduling", None)
+            if cur_async is not False:
+                logger.warning_once(
+                    "Arc A7X0 (i915) with max_model_len=%d: disabling async_scheduling "
+                    "to prevent overlapping long-prefill submissions from triggering "
+                    "i915 DMA fence timeouts. Set VLLM_A7X0_I915_ALLOW_ASYNC_SCHED=1 "
+                    "to override.",
+                    max_model_len,
+                )
+                scheduler_config.async_scheduling = False
+
+        # 2) Bound chunked-prefill batch size on i915 when timeouts are short/unverified.
+        cap_raw = os.environ.get("VLLM_A7X0_I915_MAX_BATCHED_TOKENS", "auto").strip().lower()
+        if cap_raw in ("0", "off", "false", "no", "none", "disable"):
+            return
+
+        target_cap: int | None = None
+        if cap_raw and cap_raw != "auto":
+            try:
+                parsed_cap = int(cap_raw)
+                if parsed_cap > 0:
+                    target_cap = parsed_cap
+            except ValueError:
+                target_cap = None
+        elif is_i915 and max_model_len >= 16384:
+            # Only skip the auto cap when every i915 Arc GPU explicitly reports
+            # disabled (0) or relaxed (>= 5000 ms) preempt AND heartbeat timeouts.
+            i915_devs = [
+                d
+                for d in (getattr(pci_health, "devices", ()) or ())
+                if getattr(d, "kernel_driver", "") == "i915"
+            ]
+            all_relaxed = bool(i915_devs) and all(
+                (
+                    getattr(d, "preempt_timeout_ms", None) == 0
+                    or (
+                        isinstance(getattr(d, "preempt_timeout_ms", None), int)
+                        and getattr(d, "preempt_timeout_ms") >= 5000
+                    )
+                )
+                and (
+                    getattr(d, "heartbeat_interval_ms", None) == 0
+                    or (
+                        isinstance(getattr(d, "heartbeat_interval_ms", None), int)
+                        and getattr(d, "heartbeat_interval_ms") >= 5000
+                    )
+                )
+                for d in i915_devs
+            )
+            if not all_relaxed:
+                target_cap = 512
+
+        if target_cap is None:
+            return
+
+        if not getattr(scheduler_config, "enable_chunked_prefill", False):
+            return
+        if getattr(scheduler_config, "is_multimodal_model", False):
+            return
+
+        cur_batched = getattr(scheduler_config, "max_num_batched_tokens", None)
+        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
+        effective_cap = max(int(target_cap), int(max_num_seqs))
+        if isinstance(cur_batched, int) and cur_batched > effective_cap:
+            logger.warning_once(
+                "Arc A7X0 (i915) with max_model_len=%d: capping max_num_batched_tokens "
+                "from %d to %d to keep single prefill steps within i915 compute "
+                "preemption/fence timeout budgets. Set "
+                "VLLM_A7X0_I915_MAX_BATCHED_TOKENS=0 to disable this cap.",
+                max_model_len,
+                cur_batched,
+                effective_cap,
+            )
+            scheduler_config.max_num_batched_tokens = effective_cap
+            if getattr(scheduler_config, "max_num_encoder_input_tokens", None) == cur_batched:
+                scheduler_config.max_num_encoder_input_tokens = effective_cap
+            if getattr(scheduler_config, "encoder_cache_size", None) == cur_batched:
+                scheduler_config.encoder_cache_size = effective_cap
 
     @classmethod
     def support_static_graph_mode(cls) -> bool:

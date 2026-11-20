@@ -1,13 +1,16 @@
 --- a/vllm/v1/attention/ops/triton_unified_attention.py
 +++ b/vllm/v1/attention/ops/triton_unified_attention.py
-@@ -44,6 +44,41 @@
+@@ -44,6 +44,44 @@
  
      is_gfx1201 = on_gfx1201()
      is_gfx1100 = on_gfx1100()
 +
 +
++import threading as _dg2_threading
++
 +_DG2_HW_CACHE: bool | None = None
 +_DG2_MAX_SLM_BYTES = 65536
++_DG2_CHUNK_TLS = _dg2_threading.local()
 +
 +
 +def _is_xpu_dg2_platform() -> bool:
@@ -42,7 +45,130 @@
  
  # The tables are keyed by the padded head size (next power of 2), which the kernel's
  # tiles use: head_size 96 runs as 128, 192 as 256.
-@@ -1353,6 +1388,54 @@
+@@ -1037,6 +1075,122 @@
+     if sinks is not None:
+         assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
+ 
++    # DG2 (Arc A7X0): sub-chunk long-context causal 2D prefill (e.g. 32k Gemma 4
++    # 512-head global attention) so individual Triton launches and i915 ccs0
++    # queues stay well below preempt_timeout_ms / dma_fence timeout budgets.
++    if (
++        _is_xpu_dg2_platform()
++        and not getattr(_DG2_CHUNK_TLS, "active", False)
++        and max_seqlen_q > 1
++        and use_causal
++        and not use_per_seq_causal
++        and mm_prefix_range is None
++        and rswa_window is None
++        and qq_bias is None
++        and chunk_lookback < 0
++    ):
++        _dg2_extra = {
++            "softmax_scale": softmax_scale,
++            "softcap": softcap,
++            "num_par_softmax_segments": num_par_softmax_segments,
++            "softmax_segm_output": softmax_segm_output,
++            "softmax_segm_max": softmax_segm_max,
++            "softmax_segm_expsum": softmax_segm_expsum,
++            "alibi_slopes": alibi_slopes,
++            "output_scale": output_scale,
++            "sinks": sinks,
++            "use_alibi_sqrt": use_alibi_sqrt,
++            "kv_quant_mode": kv_quant_mode,
++            "k_scale_cache": k_scale_cache,
++            "v_scale_cache": v_scale_cache,
++            "use_td": use_td,
++            "mm_prefix_clamp_sliding_window": mm_prefix_clamp_sliding_window,
++        }
++        try:
++            from vllm_intel_a7x0.triton_a7x0_config import (
++                maybe_run_dg2_chunked_unified_attention,
++            )
++
++            _DG2_CHUNK_TLS.active = True
++            try:
++                if maybe_run_dg2_chunked_unified_attention(
++                    unified_attention,
++                    q=q,
++                    k=k,
++                    v=v,
++                    out=out,
++                    cu_seqlens_q=cu_seqlens_q,
++                    max_seqlen_q=max_seqlen_q,
++                    seqused_k=seqused_k,
++                    max_seqlen_k=max_seqlen_k,
++                    window_size=window_size,
++                    block_table=block_table,
++                    causal=causal,
++                    q_descale=q_descale,
++                    k_descale=k_descale,
++                    v_descale=v_descale,
++                    qq_bias=qq_bias,
++                    mm_prefix_range=mm_prefix_range,
++                    rswa_prefix_lens=rswa_prefix_lens,
++                    rswa_window=rswa_window,
++                    chunk_lookback=chunk_lookback,
++                    extra_kwargs=_dg2_extra,
++                ):
++                    return
++            finally:
++                _DG2_CHUNK_TLS.active = False
++        except ImportError:
++            _sw = 1 + int(window_size[0]) if int(window_size[0]) >= 0 else 0
++            _eff_k = min(int(max_seqlen_k), _sw) if _sw > 0 else int(max_seqlen_k)
++            _hs_p = triton.next_power_of_2(int(q.shape[2]))
++            if (
++                len(seqused_k) == 1
++                and int(q.shape[0]) == int(max_seqlen_q)
++                and _eff_k > 0
++                and int(max_seqlen_q) * _eff_k * _hs_p > 134217728
++            ):
++                _sub_q = max(32, 134217728 // (_eff_k * _hs_p))
++                if _sub_q < int(max_seqlen_q):
++                    _q_tot = int(max_seqlen_q)
++                    _DG2_CHUNK_TLS.active = True
++                    try:
++                        for _st in range(0, _q_tot, _sub_q):
++                            _ed = min(_q_tot, _st + _sub_q)
++                            _cl = _ed - _st
++                            _tr = _q_tot - _ed
++                            unified_attention(
++                                q=q[_st:_ed],
++                                k=k,
++                                v=v,
++                                out=out[_st:_ed],
++                                cu_seqlens_q=torch.tensor(
++                                    [0, _cl],
++                                    dtype=cu_seqlens_q.dtype,
++                                    device=cu_seqlens_q.device,
++                                ),
++                                max_seqlen_q=_cl,
++                                seqused_k=seqused_k if _tr == 0 else (seqused_k - _tr),
++                                max_seqlen_k=max(_cl, int(max_seqlen_k) - _tr),
++                                window_size=window_size,
++                                block_table=block_table,
++                                causal=causal,
++                                q_descale=q_descale,
++                                k_descale=k_descale,
++                                v_descale=v_descale,
++                                qq_bias=qq_bias,
++                                mm_prefix_range=mm_prefix_range,
++                                rswa_prefix_lens=rswa_prefix_lens,
++                                rswa_window=rswa_window,
++                                chunk_lookback=chunk_lookback,
++                                seq_threshold_3D=None,
++                                **_dg2_extra,
++                            )
++                            if hasattr(torch, "xpu") and q.device.type == "xpu":
++                                torch.xpu.synchronize()
++                        return
++                    finally:
++                        _DG2_CHUNK_TLS.active = False
++
+     use_per_token_head_scales = kv_quant_mode in (
+         KVQuantMode.INT8_PER_TOKEN_HEAD,
+         KVQuantMode.FP8_PER_TOKEN_HEAD,
+@@ -1353,6 +1507,54 @@
                  )
                  if config is not None:
                      TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config

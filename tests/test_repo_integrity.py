@@ -422,6 +422,15 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         self.assertIn("0x56A0", vllm_patch_0003)
         self.assertIn("block_m_hint=BLOCK_M", vllm_patch_0003)
 
+        # Issue #13: DG2 long-prefill query sub-chunking + i915 timeout diagnostics
+        self.assertIn("maybe_run_dg2_chunked_unified_attention", vllm_patch_0003)
+        self.assertIn("_DG2_CHUNK_TLS", vllm_patch_0003)
+        host_check_sh = (ROOT_DIR / "scripts" / "check_host_a7x0.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("preempt_timeout_ms", host_check_sh)
+        self.assertIn("heartbeat_interval_ms", host_check_sh)
+
         # Issue #3: FindoneDNN.cmake + setup.py honor vendored third_party/oneDNN offline
         xk_patch_0003 = (
             ROOT_DIR
