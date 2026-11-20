@@ -75,7 +75,11 @@ if _build_native_enabled():
                 "cxx": ["-O3", "-DNDEBUG", "-std=c++20", "-DTORCH_EXTENSION_NAME=_a7x0_C"],
                 "sycl": sycl_flags,
             },
-            extra_link_args=["-fsycl", "-Wl,-rpath,$ORIGIN/../../torch/lib"],
+            extra_link_args=[
+                "-fsycl",
+                "-Wl,-rpath,$ORIGIN/../../torch/lib",
+                "-Wl,-rpath,$ORIGIN/../../../../lib",
+            ],
         )
     )
     cmdclass["build_ext"] = BuildExtension.with_options(use_ninja=True)

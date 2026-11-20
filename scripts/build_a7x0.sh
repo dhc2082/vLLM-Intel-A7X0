@@ -55,6 +55,10 @@ uv pip install --python "$VENV_DIR/bin/python" --index-strategy unsafe-best-matc
   -r "$ROOT_DIR/third_party/vllm-xpu-kernels/requirements.txt" \
   -r "$ROOT_DIR/third_party/vllm/requirements/xpu.txt"
 
+# Keep PyTorch XPU's wheel Intel SYCL/UR runtime libraries ahead of older
+# system oneAPI paths injected by setvars.sh (fixes UR loader mismatches).
+export LD_LIBRARY_PATH="$VENV_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 echo "==> Building patched third_party/vllm-xpu-kernels for DG2/A7X0"
 pushd "$ROOT_DIR/third_party/vllm-xpu-kernels" >/dev/null
 uv pip install --python "$VENV_DIR/bin/python" --no-build-isolation --no-deps --force-reinstall -e .
@@ -74,3 +78,4 @@ echo "==> Verifying DG2 vllm_xpu_kernels & _a7x0_C symbols"
 "$VENV_DIR/bin/python" -c "import torch, vllm_xpu_kernels, vllm_intel_a7x0._a7x0_C; assert hasattr(torch.ops._xpu_C, 'is_dg2'); print('[OK] is_dg2 and _a7x0_C symbols active')"
 
 echo "Build complete. Activate via: source $VENV_DIR/bin/activate"
+echo "If running in a shell with oneAPI setvars sourced, ensure: export LD_LIBRARY_PATH=\"$VENV_DIR/lib:\${LD_LIBRARY_PATH:-}\""

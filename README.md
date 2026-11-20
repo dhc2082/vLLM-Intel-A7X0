@@ -28,7 +28,7 @@ vLLM-Intel-A7X0/
 ├── benchmarks/                  # 内核数值精度/GDDR6 带宽基准与 vLLM Serving 吞吐规划工具
 ├── docs/ARCHITECTURE_ZH.md      # 三层混合加速架构与多卡异构切分设计详解
 ├── scripts/                     # 上游同步、Monorepo 校验、补丁应用、主机健康检查与编译脚本
-├── docker/Dockerfile.a7x0       # Intel OMIX / oneAPI 2026.x + DG2 AOT 容器构建文件
+├── docker/Dockerfile.a7x0       # Intel Deep Learning Essentials (oneAPI 2026.x) + DG2 AOT 容器构建文件
 ├── .github/workflows/ci.yml     # 自动化 Monorepo / 补丁干跑 / 单测 / 仿真基准 CI
 ├── tests/                       # 纯 Python 单元测试（Mock torch.xpu / sysfs 全链路校验）
 └── third_party/
@@ -53,13 +53,13 @@ vLLM-Intel-A7X0/
 2. **原生 DG2 SYCL/ESIMD 扩展 (`csrc/a7x0`)**：
    - `_a7x0_C` 提供 `esimd_gemv_w4a16`（支持对称及由 [`linear_dispatch.py`](python/vllm_intel_a7x0/linear_dispatch.py) 自动预打包的 K-packed 非对称 Zero-Point）、`esimd_gemv_fp16`（按 28 vs 32 Xe-cores 动态 split-K）、`esimd_fused_add_rmsnorm` / `esimd_rmsnorm`（128-GRF VL=128/64/16）、`esimd_silu_and_mul` / `esimd_rotary_embedding`，以及原生 Xe-HPG SIMD16 SLM Split-K 解码 `paged_attn_decode`（strided `NHD` 布局，`head_size_v == head_size`）。
 3. **最小化上游补丁 (`patches/`)**：
-   - `vllm-xpu-kernels` 增加 `acm-g10`/`dg2` AOT 探测与 `setup.py` FA2/XE2 目标门控；`vllm` 注入 `supports_triton_2d_block_io` 门控、显存对齐、作用域限定到 DG2 的 `all_reduce` clone、`prepare_w4a16_esimd_cache` / `supports_xpu_graph` / KV Cache dtype 门控，以及 **Triton Unified Attention / FusedMoE DG2 128-GRF 配置**（`num_stages=1`, `num_warps=2/4`）。
+   - `vllm-xpu-kernels` 增加 `acm-g10`/`dg2` AOT 探测、`setup.py` FA2/XE2 目标门控与离线 `third_party/oneDNN` 缓存覆盖转发（`FETCHCONTENT_SOURCE_DIR_ONEDNN`）；`vllm` 注入 `supports_triton_2d_block_io` 门控、显存对齐、作用域限定到 DG2 的 `all_reduce` clone、`prepare_w4a16_esimd_cache` / `supports_xpu_graph` / KV Cache dtype 门控，以及 **Triton Unified Attention / FusedMoE DG2 128-GRF 配置**（`num_stages=1`, `num_warps=2/4`）。
 
 ---
 
 ## 4. 主机检查、编译与测试
 
-> 本仓库不预置二进制编译产物；请在使用前确保主机已安装 Intel GPU 驱动（推荐 `xe` KMD 或最新 `i915` + `level-zero`）、开启 BIOS **Above 4G Decoding & ReBAR** 并加载 Intel oneAPI 2026.x / Intel OMIX。
+> 本仓库不预置二进制编译产物；请在使用前确保主机已安装 Intel GPU 驱动（推荐 `xe` KMD 或最新 `i915` + `level-zero`、`libze-dev`、`intel-ocloc`、`intel-opencl-icd`）、开启 BIOS **Above 4G Decoding & ReBAR** 并加载 Intel Deep Learning Essentials / oneAPI 2026.x（容器构建默认基于 `intel/deep-learning-essentials:2026.0.0-devel-ubuntu24.04`，并在 `setvars.sh` 后自动将 venv 运行时库置于 `LD_LIBRARY_PATH` 最前）。
 
 ### 4.1 运行主机健康检查（不触发编译）
 

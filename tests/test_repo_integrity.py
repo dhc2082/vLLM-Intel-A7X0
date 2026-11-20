@@ -98,6 +98,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         # Verify ALL patches under patches/vllm-xpu-kernels apply cumulatively in order
         xk_patched_rel_files = [
             "CMakeLists.txt",
+            "cmake/Modules/FindoneDNN.cmake",
             "csrc/utils.h",
             "csrc/xpu/ops.h",
             "csrc/xpu/utils.cpp",
@@ -107,7 +108,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         xk_patches = sorted(
             (ROOT_DIR / "patches" / "vllm-xpu-kernels").glob("*.patch")
         )
-        self.assertGreaterEqual(len(xk_patches), 2)
+        self.assertGreaterEqual(len(xk_patches), 3)
         with tempfile.TemporaryDirectory() as xktmp:
             xk_root = Path(xktmp)
             for rel in xk_patched_rel_files:
@@ -132,7 +133,17 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             setup_src = (xk_root / "setup.py").read_text(encoding="utf-8")
             ast.parse(setup_src, filename="setup.py")
             self.assertIn("_is_dg2_only_aot", setup_src)
-            self.assertIn("is_xe_hpg_arch", (xk_root / "csrc" / "xpu" / "torch_bindings.cpp").read_text(encoding="utf-8"))
+            self.assertIn("FETCHCONTENT_SOURCE_DIR_", setup_src)
+            find_onednn_src = (
+                xk_root / "cmake" / "Modules" / "FindoneDNN.cmake"
+            ).read_text(encoding="utf-8")
+            self.assertIn("ENV{FETCHCONTENT_SOURCE_DIR_ONEDNN}", find_onednn_src)
+            self.assertIn(
+                "is_xe_hpg_arch",
+                (xk_root / "csrc" / "xpu" / "torch_bindings.cpp").read_text(
+                    encoding="utf-8"
+                ),
+            )
 
     def test_dg2_sycl_kernels_free_of_banned_intrinsics(self) -> None:
         csrc_dir = ROOT_DIR / "csrc" / "a7x0"
@@ -244,6 +255,124 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         self.assertNotIn('reg_name = "silu_and_mul"', ops_txt)
         self.assertNotIn('reg_name = "rms_norm"', ops_txt)
         self.assertIn("RotaryEmbedding", ops_txt)
+
+    def test_docker_build_scripts_and_offline_onednn_override(self) -> None:
+        import os
+
+        dockerfile = (ROOT_DIR / "docker" / "Dockerfile.a7x0").read_text(
+            encoding="utf-8"
+        )
+        build_sh = (ROOT_DIR / "scripts" / "build_a7x0.sh").read_text(
+            encoding="utf-8"
+        )
+        root_setup = (ROOT_DIR / "setup.py").read_text(encoding="utf-8")
+
+        # Issue #1: valid Intel DL Essentials devel tag + non-conflicting base GPU packages
+        self.assertIn(
+            "intel/deep-learning-essentials:2026.0.0-devel-ubuntu24.04", dockerfile
+        )
+        self.assertNotIn("2026.0-ubuntu24.04", dockerfile)
+        self.assertNotIn("intel-omix-dev", dockerfile)
+        self.assertNotIn("noble unified", dockerfile)
+        for pkg in ("libze-dev", "libze-intel-gpu1", "intel-ocloc", "intel-opencl-icd"):
+            self.assertIn(pkg, dockerfile)
+
+        # Issue #2: venv runtime libs must precede setvars oneAPI paths in LD_LIBRARY_PATH
+        setvars_pos = dockerfile.index("setvars.sh")
+        ld_build_pos = dockerfile.index('export LD_LIBRARY_PATH="${VIRTUAL_ENV}/lib')
+        xk_docker_pos = dockerfile.index("./third_party/vllm-xpu-kernels")
+        self.assertLess(setvars_pos, ld_build_pos)
+        self.assertLess(ld_build_pos, xk_docker_pos)
+        self.assertIn('LD_LIBRARY_PATH="${VIRTUAL_ENV}/lib:', dockerfile)
+
+        sh_req_pos = build_sh.index("requirements/xpu.txt")
+        sh_ld_pos = build_sh.index('export LD_LIBRARY_PATH="$VENV_DIR/lib')
+        sh_xk_pos = build_sh.rindex('third_party/vllm-xpu-kernels"')
+        self.assertLess(sh_req_pos, sh_ld_pos)
+        self.assertLess(sh_ld_pos, sh_xk_pos)
+        self.assertIn("$ORIGIN/../../../../lib", root_setup)
+
+        # Issue #3: FindoneDNN.cmake + setup.py honor vendored third_party/oneDNN offline
+        xk_patch_0003 = (
+            ROOT_DIR
+            / "patches"
+            / "vllm-xpu-kernels"
+            / "0003-offline-vendored-onednn-source-override.patch"
+        )
+        self.assertTrue(xk_patch_0003.is_file())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            find_dst = tmp_root / "cmake" / "Modules" / "FindoneDNN.cmake"
+            find_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                ROOT_DIR
+                / "third_party"
+                / "vllm-xpu-kernels"
+                / "cmake"
+                / "Modules"
+                / "FindoneDNN.cmake",
+                find_dst,
+            )
+            setup_dst = tmp_root / "setup.py"
+            shutil.copy2(
+                ROOT_DIR / "third_party" / "vllm-xpu-kernels" / "setup.py",
+                setup_dst,
+            )
+            for p_name in (
+                "0002-dg2-setup-extension-gating.patch",
+                "0003-offline-vendored-onednn-source-override.patch",
+            ):
+                p_res = subprocess.run(
+                    ["patch", "-d", str(tmp_root), "-p1", "--forward"],
+                    input=(
+                        ROOT_DIR / "patches" / "vllm-xpu-kernels" / p_name
+                    ).read_text(encoding="utf-8"),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_res.returncode, 0, msg=p_res.stdout + p_res.stderr)
+
+            cmake_bin = shutil.which("cmake")
+            if cmake_bin:
+                # Non-compiling FetchContent resolution check using patched FindoneDNN logic
+                patched_find = find_dst.read_text(encoding="utf-8")
+                extract_end = patched_find.index("set(DNNL_ENABLE_PRIMITIVE_CACHE")
+                fc_block = patched_find[:extract_end].replace(
+                    "if(NOT ONEDNN_FOUND)\n", ""
+                )
+                probe_src = tmp_root / "cmake_probe_src"
+                probe_bld = tmp_root / "cmake_probe_bld"
+                probe_src.mkdir()
+                (probe_src / "CMakeLists.txt").write_text(
+                    "cmake_minimum_required(VERSION 3.25)\n"
+                    "project(onednn_fc_probe NONE)\n"
+                    'set(ONEDNN_GIT_REPO "https://invalid.example.invalid/never_clone.git" CACHE STRING "")\n'
+                    'set(ONEDNN_GIT_TAG "0e2a5bfeef1bfbffc3137464606540233086ce9b" CACHE STRING "")\n'
+                    + fc_block
+                    + "\nFetchContent_Populate(oneDNN)\n"
+                    + 'message(STATUS "RESOLVED_ONEDNN_SOURCE_DIR=${onednn_SOURCE_DIR}")\n',
+                    encoding="utf-8",
+                )
+                vendored_onednn = (ROOT_DIR / "third_party" / "oneDNN").resolve()
+                env = os.environ.copy()
+                env["FETCHCONTENT_SOURCE_DIR_ONEDNN"] = str(vendored_onednn)
+                cmake_res = subprocess.run(
+                    [cmake_bin, "-S", str(probe_src), "-B", str(probe_bld)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    cmake_res.returncode,
+                    0,
+                    msg=cmake_res.stdout + "\n" + cmake_res.stderr,
+                )
+                self.assertIn(
+                    f"RESOLVED_ONEDNN_SOURCE_DIR={vendored_onednn}",
+                    cmake_res.stdout,
+                )
 
 
 if __name__ == "__main__":
