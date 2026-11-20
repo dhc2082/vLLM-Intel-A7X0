@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - allow torchless preflight CLI usage
+    torch = None  # type: ignore[assignment]
 
 # Intel Arc Alchemist DG2 / ACM-G10 naming & identifier patterns
 A770_PATTERNS = ("a770",)

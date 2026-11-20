@@ -101,10 +101,21 @@ python3 -B benchmarks/bench_a7x0_kernels.py
 |---|---|---|
 | `VLLM_A7X0_ENABLE_ESIMD_GEMV` | `1` | 解码小 Batch (`M<=4`) 时将 FP16/W4A16 线性层路由至 ESIMD GEMV，预填充保留 oneDNN |
 | `VLLM_A7X0_ESIMD_RMSNORM` | `1` | 解码小 Batch (`M<=8`) 时将 FP16 RMSNorm/Add-RMSNorm 路由至 ESIMD 内核 |
+| `VLLM_A7X0_ESIMD_ACT_ROPE` | `1` | 解码小 Batch (`M<=8`) 时将 FP16 SwiGLU (`silu_and_mul`) 与 NeoX/GPT-J RoPE 路由至 ESIMD 内核 |
 | `VLLM_A7X0_USE_CUSTOM_ATTN` | `0` | 设为 `1` 后可实验性将纯 FP16 解码 Attention 路由至原生 `_a7x0_C.paged_attn_decode` |
 | `VLLM_A7X0_ENABLE_XPU_GRAPH` | `0` | 默认禁用 DG2 上不稳定的静态 XPU Graph (`cudagraph_mode=NONE`)，设为 `1` 可手动放行 |
 | `VLLM_A7X0_AUTO_FP16` | `1` | 自动将配置中的 `bfloat16` 转换为 `float16` |
 | `VLLM_A7X0_ASSUME_NO_P2P` | `0` | 设为 `1`（或检测到 ReBAR 关闭）时自动注入 `CCL_ZE_IPC_EXCHANGE=sockets` |
+
+### 统一启动与容量评估 CLI (`vllm-a7x0`)
+
+```bash
+# 评估 14B W4A16 模型在 A770-16G + A750-8G 混卡下的显存占用、KV 并发上限与自动 PP 分层：
+vllm-a7x0 plan --params-b 14 --quant w4a16 --layers 48 --sku A770-16G+A750-8G --context-len 4096
+
+# 自动注入全部 DG2 安全环境变量并生成/启动 vllm serve 命令：
+vllm-a7x0 serve Qwen/Qwen2.5-14B-Instruct-AWQ --dry-run
+```
 
 ### 典型启动示例
 

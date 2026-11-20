@@ -30,8 +30,11 @@ jobs:
       - name: Run full unit test suite
         run: python3 -B -m unittest discover -s tests -v
 
-      - name: Verify benchmark simulation & serving plan dry-run
+      - name: Verify benchmark simulation, serving plan & unified CLI preflight
         run: |
           python3 -B benchmarks/bench_a7x0_kernels.py --simulate --sku A770 --json >/dev/null
           python3 -B benchmarks/bench_a7x0_kernels.py --simulate --sku A750 --json >/dev/null
           python3 -B benchmarks/bench_a7x0_serving.py --profile mixed-pp2 --dry-run --json >/dev/null
+          PYTHONPATH=python python3 -B -m vllm_intel_a7x0.cli plan --params-b 14 --quant w4a16 --sku A770-16G+A750-8G --json >/dev/null
+          PYTHONPATH=python python3 -B -m vllm_intel_a7x0.cli serve Qwen/Qwen2.5-14B-Instruct-AWQ --sku A770-16G+A750-8G --layers 48 --dry-run --json >/dev/null
+          PYTHONPATH=python python3 -B -m vllm_intel_a7x0.cli doctor --json >/dev/null

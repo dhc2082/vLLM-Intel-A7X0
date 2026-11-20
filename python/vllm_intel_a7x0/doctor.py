@@ -6,7 +6,10 @@ import json
 import os
 from typing import Any
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - allow torchless host diagnostics
+    torch = None  # type: ignore[assignment]
 
 from .device_detect import A7X0TopologyInfo, get_a7x0_topology_info
 from .multi_gpu import (
@@ -78,8 +81,8 @@ def diagnose_a7x0_environment(sysfs_root: str = "/sys") -> dict[str, Any]:
                 layers, topology
             )
 
-    native_loaded = hasattr(torch.ops, "_a7x0_C")
-    if not native_loaded:
+    native_loaded = torch is not None and hasattr(torch, "ops") and hasattr(torch.ops, "_a7x0_C")
+    if not native_loaded and torch is not None:
         try:
             import vllm_intel_a7x0._a7x0_C  # noqa: F401
 
@@ -90,7 +93,7 @@ def diagnose_a7x0_environment(sysfs_root: str = "/sys") -> dict[str, Any]:
     all_warnings = list(topology.warnings) + list(pci_health.warnings)
 
     return {
-        "xpu_available": hasattr(torch, "xpu") and bool(torch.xpu.is_available()),
+        "xpu_available": torch is not None and hasattr(torch, "xpu") and bool(torch.xpu.is_available()),
         "device_count": n_devs,
         "is_homogeneous": topology.is_homogeneous,
         "recommended_parallelism": topology.recommended_parallelism,
