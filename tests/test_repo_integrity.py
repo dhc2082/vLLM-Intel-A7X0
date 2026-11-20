@@ -100,6 +100,9 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "CMakeLists.txt",
             "cmake/Modules/FindoneDNN.cmake",
             "csrc/utils.h",
+            "csrc/xpu/attn/attn_interface.cpp",
+            "csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp",
+            "csrc/xpu/grouped_gemm/moe_shared_fused_interface.cpp",
             "csrc/xpu/ops.h",
             "csrc/xpu/utils.cpp",
             "csrc/xpu/torch_bindings.cpp",
@@ -108,7 +111,7 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         xk_patches = sorted(
             (ROOT_DIR / "patches" / "vllm-xpu-kernels").glob("*.patch")
         )
-        self.assertGreaterEqual(len(xk_patches), 3)
+        self.assertGreaterEqual(len(xk_patches), 4)
         with tempfile.TemporaryDirectory() as xktmp:
             xk_root = Path(xktmp)
             for rel in xk_patched_rel_files:
@@ -138,6 +141,14 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
                 xk_root / "cmake" / "Modules" / "FindoneDNN.cmake"
             ).read_text(encoding="utf-8")
             self.assertIn("ENV{FETCHCONTENT_SOURCE_DIR_ONEDNN}", find_onednn_src)
+            for rel in (
+                "csrc/xpu/attn/attn_interface.cpp",
+                "csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp",
+                "csrc/xpu/grouped_gemm/moe_shared_fused_interface.cpp",
+            ):
+                iface_txt = (xk_root / rel).read_text(encoding="utf-8")
+                self.assertIn('#include "utils.h"', iface_txt, msg=rel)
+                self.assertNotIn('#include "csrc/utils.h"', iface_txt, msg=rel)
             self.assertIn(
                 "is_xe_hpg_arch",
                 (xk_root / "csrc" / "xpu" / "torch_bindings.cpp").read_text(
@@ -285,12 +296,32 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
         self.assertLess(ld_build_pos, xk_docker_pos)
         self.assertIn('LD_LIBRARY_PATH="${VIRTUAL_ENV}/lib:', dockerfile)
 
+        # Issue #4: initialize oneAPI setvars.sh before enabling bash nounset/errexit
+        setvars_cmd_pos = dockerfile.index(
+            "source /opt/intel/oneapi/setvars.sh --force"
+        )
+        strict_cmd_pos = dockerfile.index("set -euo pipefail")
+        self.assertLess(setvars_cmd_pos, strict_cmd_pos)
+
         sh_req_pos = build_sh.index("requirements/xpu.txt")
         sh_ld_pos = build_sh.index('export LD_LIBRARY_PATH="$VENV_DIR/lib')
         sh_xk_pos = build_sh.rindex('third_party/vllm-xpu-kernels"')
         self.assertLess(sh_req_pos, sh_ld_pos)
         self.assertLess(sh_ld_pos, sh_xk_pos)
         self.assertIn("$ORIGIN/../../../../lib", root_setup)
+
+        # Issue #5: DG2 grouped GEMM & attn interfaces resolve utils.h via target PRIVATE csrc
+        cmake_utils = (
+            ROOT_DIR / "third_party" / "vllm-xpu-kernels" / "cmake" / "utils.cmake"
+        ).read_text(encoding="utf-8")
+        self.assertIn("target_include_directories(${GPU_MOD_NAME} PRIVATE csrc", cmake_utils)
+        xk_patch_0004 = (
+            ROOT_DIR
+            / "patches"
+            / "vllm-xpu-kernels"
+            / "0004-dg2-grouped-gemm-utils-include.patch"
+        )
+        self.assertTrue(xk_patch_0004.is_file())
 
         # Issue #3: FindoneDNN.cmake + setup.py honor vendored third_party/oneDNN offline
         xk_patch_0003 = (

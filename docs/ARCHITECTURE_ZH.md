@@ -65,6 +65,7 @@ flowchart TD
 - `patches/vllm-xpu-kernels/0001-dg2-xe-hpg-aot-and-arch-detection.patch`：补充 `acm-g10` / `dg2` AOT 目标与架构探测，并在关闭 XE2/XE3P 时屏蔽 SYCL-TLA。
 - `patches/vllm-xpu-kernels/0002-dg2-setup-extension-gating.patch`：令 `setup.py` 与 `CMakeLists.txt` 保持一致的 DG2 构建开关门控（自动跳过 `_vllm_fa2_C` 等 XE2 目标）。
 - `patches/vllm-xpu-kernels/0003-offline-vendored-onednn-source-override.patch`：在 `setup.py` 将 `FETCHCONTENT_SOURCE_DIR_*` / `VLLM_CUTLASS_SRC_DIR` / `CMAKE_ARGS` 作为 `-D` CMake Cache 参数透传，并在 `FindoneDNN.cmake` 将 `$ENV{FETCHCONTENT_SOURCE_DIR_ONEDNN}` 写入 CMake Cache 强制使用仓库内置 `third_party/oneDNN` 离线源码。
+- `patches/vllm-xpu-kernels/0004-dg2-grouped-gemm-utils-include.patch`：将 `grouped_gemm_interface.cpp`、`moe_shared_fused_interface.cpp` 与 `attn_interface.cpp` 的 `#include "csrc/utils.h"` 统一改为 `#include "utils.h"`，复用目标已配置好的 `csrc` include 目录，消除关闭 `XE2`/`XE3P`/`SYCL_TLA` 时 `_xpu_C` 编译找不到头文件的报错（Issue #5）。
 - `patches/vllm/0001-a7x0-triton-td-and-moe-guard.patch`：`tensor_descriptor.py` 与 `supports_triton_2d_block_io` 门控及 MoE 对齐门控。
 - `patches/vllm/0002-a7x0-memory-allreduce-and-linear.patch`：显存统计校准、作用域限定 `is_xe_hpg()` 的 `all_reduce_out_place` clone 保护、`torch_utils.supports_xpu_graph` 及 `mixed_precision/xpu.py` `prepare_w4a16_esimd_cache` 钩子。
 - `patches/vllm/0003-a7x0-triton-grf-configs.patch`：结合 [`triton_a7x0_config.py`](file:///home/antigravity/dhc2082/vLLM-Intel-A7X0/python/vllm_intel_a7x0/triton_a7x0_config.py) 对 `triton_unified_attention.py` 施加 `num_stages=1`、`num_warps=2/4` 与按 `head_size` 收窄 `TILE_SIZE` 的 DG2 专用配置。

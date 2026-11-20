@@ -46,8 +46,8 @@ ENV PATH="${VIRTUAL_ENV}/bin:${PATH}" \
 
 COPY . /workspace/vLLM-Intel-A7X0
 
-RUN bash -lc 'set -euo pipefail && \
-    set +u && source /opt/intel/oneapi/setvars.sh --force && set -u && \
+RUN bash -lc 'source /opt/intel/oneapi/setvars.sh --force && \
+    set -euo pipefail && \
     export LD_LIBRARY_PATH="${VIRTUAL_ENV}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" && \
     bash scripts/apply_patches.sh && \
     export VLLM_CUTLASS_SRC_DIR=/workspace/vLLM-Intel-A7X0/third_party/sycl-tla && \

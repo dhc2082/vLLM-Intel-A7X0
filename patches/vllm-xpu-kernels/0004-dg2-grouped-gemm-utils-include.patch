@@ -1,0 +1,25 @@
+--- a/csrc/xpu/attn/attn_interface.cpp
++++ b/csrc/xpu/attn/attn_interface.cpp
+@@ -1,4 +1,4 @@
+-#include "csrc/utils.h"
++#include "utils.h"
+ #include "attn_interface.h"
+ 
+ #ifdef VLLM_XPU_ENABLE_XE2
+--- a/csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp
++++ b/csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp
+@@ -1,4 +1,4 @@
+-#include "csrc/utils.h"
++#include "utils.h"
+ #include "grouped_gemm_interface.h"
+ #include <stdio.h>
+ 
+--- a/csrc/xpu/grouped_gemm/moe_shared_fused_interface.cpp
++++ b/csrc/xpu/grouped_gemm/moe_shared_fused_interface.cpp
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: Apache-2.0
+-#include "csrc/utils.h"
++#include "utils.h"
+ #include "moe_shared_fused_interface.h"
+ 
+ #ifdef VLLM_XPU_ENABLE_XE2
