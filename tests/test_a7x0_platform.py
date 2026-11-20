@@ -149,6 +149,139 @@ class TestArcA7X0Platform(unittest.TestCase):
             AttentionBackendEnum.TRITON_ATTN,
         )
 
+    def test_supported_dtypes_env_vars_and_quant_kv_fail_fast(self) -> None:
+        import torch
+        from vllm_intel_a7x0.platform import ArcA7X0Platform
+
+        inst = ArcA7X0Platform()
+        self.assertEqual(inst.supported_dtypes, [torch.float16, torch.float32])
+        for req_env in (
+            "ZE_ENABLE_PCI_ID_ORDERING",
+            "ZE_AFFINITY_MASK",
+            "CCL_ATL_TRANSPORT",
+            "CCL_ZE_ENABLE",
+            "CCL_ZE_IPC_EXCHANGE",
+        ):
+            self.assertIn(req_env, ArcA7X0Platform.additional_env_vars)
+
+        for bad_quant in ("fp8", "mxfp4", "mxfp8", "gpt_oss_mxfp4"):
+            with self.assertRaises(ValueError):
+                ArcA7X0Platform.verify_quantization(bad_quant)
+
+        # Reject fp8* and bfloat16 KV cache dtypes cleanly
+        for bad_kv in ("fp8", "fp8_e4m3", "bfloat16"):
+            cfg_bad_kv = SimpleNamespace(
+                model_config=SimpleNamespace(dtype=torch.float16),
+                cache_config=SimpleNamespace(cache_dtype=bad_kv),
+                additional_config=None,
+                parallel_config=SimpleNamespace(world_size=1, tensor_parallel_size=1),
+            )
+            with self.assertRaises(ValueError):
+                ArcA7X0Platform.check_and_update_config(cfg_bad_kv)
+
+        # Reject INC MXFP4 & INC W4A8, preserve INC INT4 W4A16
+        cfg_inc_mxfp = SimpleNamespace(
+            model_config=SimpleNamespace(dtype=torch.float16, quantization="inc"),
+            quant_config=SimpleNamespace(
+                get_name=lambda: "inc",
+                data_type="mx_fp",
+                packing_format="auto_round:llm_compressor",
+                weight_bits=4,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            additional_config=None,
+            parallel_config=SimpleNamespace(world_size=1, tensor_parallel_size=1),
+        )
+        with self.assertRaises(ValueError):
+            ArcA7X0Platform.check_and_update_config(cfg_inc_mxfp)
+
+        os.environ["VLLM_XPU_INC_WNA16_BACKEND"] = "w4a8"
+        cfg_inc_w4a8 = SimpleNamespace(
+            model_config=SimpleNamespace(dtype=torch.float16, quantization="inc"),
+            quant_config=SimpleNamespace(
+                get_name=lambda: "inc",
+                data_type="int",
+                packing_format="auto_round:auto_gptq",
+                weight_bits=4,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            additional_config=None,
+            parallel_config=SimpleNamespace(world_size=1, tensor_parallel_size=1),
+        )
+        with self.assertRaises(ValueError):
+            ArcA7X0Platform.check_and_update_config(cfg_inc_w4a8)
+        os.environ.pop("VLLM_XPU_INC_WNA16_BACKEND", None)
+        ArcA7X0Platform.check_and_update_config(cfg_inc_w4a8)
+
+        # Preserve compressed-tensors static per-tensor/channel FP8 W8A16, reject W8A8/block-FP8
+        cfg_ct_w8a16 = SimpleNamespace(
+            model_config=SimpleNamespace(dtype=torch.float16, quantization="compressed-tensors", is_moe=False),
+            quant_config=SimpleNamespace(
+                get_name=lambda: "compressed-tensors",
+                kv_cache_scheme=None,
+                quant_format="float-quantized",
+                target_scheme_map={
+                    "Linear": {
+                        "format": "float-quantized",
+                        "weights": SimpleNamespace(type="float", num_bits=8, strategy="channel", block_structure=None),
+                        "input_activations": None,
+                    }
+                },
+            ),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            additional_config=None,
+            parallel_config=SimpleNamespace(world_size=1, tensor_parallel_size=1),
+        )
+        ArcA7X0Platform.check_and_update_config(cfg_ct_w8a16)
+
+        cfg_ct_w8a8 = SimpleNamespace(
+            model_config=SimpleNamespace(dtype=torch.float16, quantization="compressed-tensors", is_moe=False),
+            quant_config=SimpleNamespace(
+                get_name=lambda: "compressed-tensors",
+                kv_cache_scheme=None,
+                quant_format="fp8-quantized",
+                target_scheme_map={
+                    "Linear": {
+                        "format": "fp8-quantized",
+                        "weights": SimpleNamespace(type="float", num_bits=8, strategy="tensor", block_structure=None),
+                        "input_activations": SimpleNamespace(type="float", num_bits=8, strategy="tensor"),
+                    }
+                },
+            ),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+            additional_config=None,
+            parallel_config=SimpleNamespace(world_size=1, tensor_parallel_size=1),
+        )
+        with self.assertRaises(ValueError):
+            ArcA7X0Platform.check_and_update_config(cfg_ct_w8a8)
+
+        # Hardened memory accounting: rejects bool/non-xpu, preserves genuine free==0 with total>0
+        orig_acc_get_mem = getattr(torch.accelerator, "get_memory_info", None)
+        torch.accelerator.get_memory_info = lambda dev=None: (0, 16 * 1024**3)
+        mem_calls = 0
+
+        def _fake_mem_get_info(idx=0):
+            nonlocal mem_calls
+            mem_calls += 1
+            return (12 * 1024**3, 16 * 1024**3)
+
+        torch.xpu.mem_get_info = _fake_mem_get_info
+        try:
+            from vllm_intel_a7x0.platform import install_a7x0_memory_accounting
+
+            install_a7x0_memory_accounting()
+            free, total = torch.accelerator.get_memory_info(0)
+            self.assertEqual((free, total), (0, 16 * 1024**3))
+            self.assertEqual(mem_calls, 1)
+            with self.assertRaises(TypeError):
+                torch.accelerator.get_memory_info(True)
+            with self.assertRaises(RuntimeError):
+                torch.accelerator.get_memory_info("cuda:0")
+        finally:
+            torch.accelerator.get_memory_info = orig_acc_get_mem
+            if hasattr(torch.xpu, "mem_get_info"):
+                delattr(torch.xpu, "mem_get_info")
+
 
 if __name__ == "__main__":
     unittest.main()

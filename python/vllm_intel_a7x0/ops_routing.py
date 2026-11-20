@@ -14,6 +14,74 @@ logger = init_logger(__name__)
 _ROUTING_REGISTERED = False
 
 
+def _is_fake_or_compiling(*tensors: Any) -> bool:
+    compiler_mod = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler_mod, "is_compiling", None)
+    if callable(is_compiling):
+        try:
+            if is_compiling():
+                return True
+        except Exception:
+            pass
+    for t in tensors:
+        if t is None:
+            continue
+        cls_t = type(t)
+        if cls_t.__name__ == "FakeTensor" or "fake_tensor" in getattr(
+            cls_t, "__module__", ""
+        ):
+            return True
+    return False
+
+
+def _is_16b_aligned(*tensors: Any) -> bool:
+    for t in tensors:
+        if t is None or _is_fake_or_compiling(t):
+            continue
+        data_ptr_fn = getattr(t, "data_ptr", None)
+        if not callable(data_ptr_fn):
+            continue
+        try:
+            if int(data_ptr_fn()) % 16 != 0:
+                return False
+        except Exception:
+            continue
+    return True
+
+
+def _same_device(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return True
+    return getattr(a, "device", None) == getattr(b, "device", None)
+
+
+def _tensor_ndim(t: Any) -> int:
+    dim_fn = getattr(t, "dim", None)
+    if callable(dim_fn):
+        return int(dim_fn())
+    return int(getattr(t, "ndim", 0))
+
+
+def _is_weight_esimd_compatible(
+    weight: Any, hidden_size: int, ref_tensor: Any
+) -> bool:
+    if weight is None:
+        return True
+    if not hasattr(weight, "shape"):
+        # Unit-test lightweight Python list mock
+        return isinstance(weight, (list, tuple)) and len(weight) == hidden_size
+    if _tensor_ndim(weight) != 1 or int(weight.shape[0]) != hidden_size:
+        return False
+    if getattr(weight, "dtype", None) != torch.float16:
+        return False
+    is_contig_fn = getattr(weight, "is_contiguous", None)
+    if callable(is_contig_fn) and not is_contig_fn():
+        return False
+    if not _same_device(ref_tensor, weight):
+        return False
+    return _is_16b_aligned(weight)
+
+
 def has_native_a7x0_kernels() -> bool:
     """Return True if the compiled _a7x0_C SYCL/ESIMD extension is loaded."""
     return hasattr(torch.ops, "_a7x0_C") and any(
@@ -40,8 +108,8 @@ def select_rmsnorm_backend(
     """Choose RMSNorm / FusedAddRMSNorm backend on Arc A7X0.
 
     Decode calls with small token counts (`1 <= num_tokens <= 8`) on contiguous
-    FP16 tensors (`hidden_size >= 16`) avoid PyTorch/Triton launch overhead by
-    routing to `_a7x0_C.esimd_fused_add_rmsnorm` / `_a7x0_C.esimd_rmsnorm`.
+    FP16 tensors (`hidden_size >= 16` and `hidden_size % 8 == 0`) avoid PyTorch/Triton
+    launch overhead by routing to `_a7x0_C.esimd_fused_add_rmsnorm` / `_a7x0_C.esimd_rmsnorm`.
     """
     use_esimd = os.environ.get("VLLM_A7X0_ESIMD_RMSNORM", "1").strip().lower() in (
         "1",
@@ -56,6 +124,7 @@ def select_rmsnorm_backend(
         and not has_variance_override
         and 1 <= num_tokens <= 8
         and hidden_size >= 16
+        and hidden_size % 8 == 0
         and hasattr(torch.ops, "_a7x0_C")
         and hasattr(torch.ops._a7x0_C, "esimd_fused_add_rmsnorm")
         and hasattr(torch.ops._a7x0_C, "esimd_rmsnorm")
@@ -76,7 +145,13 @@ def a7x0_fused_add_rms_norm(
     is_fp16 = (
         hidden_states.dtype == torch.float16 and residual.dtype == torch.float16
     )
-    is_contig = hidden_states.is_contiguous() and residual.is_contiguous()
+    is_contig = (
+        hidden_states.is_contiguous()
+        and residual.is_contiguous()
+        and _same_device(hidden_states, residual)
+        and _is_16b_aligned(hidden_states, residual)
+        and _is_weight_esimd_compatible(weight, hidden_size, hidden_states)
+    )
 
     if (
         select_rmsnorm_backend(
@@ -114,12 +189,17 @@ def a7x0_rms_norm(
     """Execute standalone RMSNorm on A7X0."""
     hidden_size = int(x.shape[-1])
     num_tokens = int(x.numel()) // hidden_size if hidden_size > 0 else 0
+    is_contig = (
+        x.is_contiguous()
+        and _is_16b_aligned(x)
+        and _is_weight_esimd_compatible(weight, hidden_size, x)
+    )
     if (
         select_rmsnorm_backend(
             num_tokens,
             hidden_size,
             is_fp16=(x.dtype == torch.float16),
-            is_contiguous=x.is_contiguous(),
+            is_contiguous=is_contig,
         )
         == "a7x0_esimd_rmsnorm"
     ):
@@ -226,7 +306,22 @@ def install_runtime_dispatch_fallbacks() -> None:
         from vllm.model_executor.kernels.linear.mixed_precision.xpu import (
             XPUwNa16LinearKernel,
         )
-        from .linear_dispatch import a7x0_wna16_apply
+        from .linear_dispatch import a7x0_wna16_apply, prepare_w4a16_esimd_cache
+
+        if hasattr(XPUwNa16LinearKernel, "process_weights_after_loading") and not getattr(
+            XPUwNa16LinearKernel.process_weights_after_loading, "_is_a7x0_wrapped", False
+        ):
+            orig_process = XPUwNa16LinearKernel.process_weights_after_loading
+
+            def _a7x0_process_weights_after_loading(self, layer):
+                orig_process(self, layer)
+                from vllm.platforms import current_platform
+
+                if getattr(current_platform, "is_xe_hpg", lambda: False)():
+                    prepare_w4a16_esimd_cache(self, layer)
+
+            _a7x0_process_weights_after_loading._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            XPUwNa16LinearKernel.process_weights_after_loading = _a7x0_process_weights_after_loading  # type: ignore[method-assign]
 
         if not getattr(XPUwNa16LinearKernel.apply_weights, "_is_a7x0_wrapped", False):
             orig_apply = XPUwNa16LinearKernel.apply_weights
@@ -264,16 +359,38 @@ def install_runtime_dispatch_fallbacks() -> None:
 
             _a7x0_supports_xpu_graph._is_a7x0_wrapped = True  # type: ignore[attr-defined]
             torch_utils_mod.supports_xpu_graph = _a7x0_supports_xpu_graph
+
+            try:
+                import vllm.v1.worker.xpu_model_runner as xpu_runner_mod
+
+                if hasattr(xpu_runner_mod, "supports_xpu_graph"):
+                    xpu_runner_mod.supports_xpu_graph = _a7x0_supports_xpu_graph
+            except Exception:
+                pass
     except Exception as exc:  # pragma: no cover
         logger.debug("Skipping runtime XPU Graph guard: %s", exc)
-
 
     try:
         import vllm.model_executor.layers.rotary_embedding.base as rope_base_mod
 
-        rope_cls = rope_base_mod.RotaryEmbeddingBase
-        if not getattr(rope_cls.forward_xpu, "_is_a7x0_wrapped", False):
+        rope_cls = getattr(rope_base_mod, "RotaryEmbedding", None)
+        if rope_cls is None or not hasattr(rope_cls, "forward_xpu"):
+            rope_cls = getattr(rope_base_mod, "RotaryEmbeddingBase", None)
+        if (
+            rope_cls is not None
+            and hasattr(rope_cls, "forward_xpu")
+            and not getattr(rope_cls.forward_xpu, "_is_a7x0_wrapped", False)
+        ):
             orig_rope_xpu = rope_cls.forward_xpu
+
+            def _strides_esimd_ok(t: Any) -> bool:
+                stride_fn = getattr(t, "stride", None)
+                if not callable(stride_fn):
+                    return bool(t.is_contiguous()) if hasattr(t, "is_contiguous") else True
+                strides = stride_fn()
+                if not strides or strides[-1] != 1:
+                    return False
+                return all(s % 8 == 0 for s in strides[:-1])
 
             def _a7x0_rope_forward_xpu(
                 self,
@@ -285,21 +402,51 @@ def install_runtime_dispatch_fallbacks() -> None:
 
                 if getattr(current_platform, "is_xe_hpg", lambda: False)():
                     rot_dim = int(getattr(self, "rotary_dim", self.head_size))
+                    head_size = int(self.head_size)
                     cos_sin = self._match_cos_sin_cache_dtype(query)
-                    num_tokens = int(query.shape[0]) if query.ndim >= 1 else 0
+                    pos_ndim = _tensor_ndim(positions)
+                    q_ndim = _tensor_ndim(query)
+                    k_ndim = _tensor_ndim(key) if key is not None else 2
+                    num_tokens = int(positions.shape[0]) if pos_ndim == 1 else 0
+                    shapes_ok = (
+                        pos_ndim == 1
+                        and q_ndim in (2, 3)
+                        and k_ndim in (2, 3)
+                        and num_tokens > 0
+                        and int(query.shape[0]) == num_tokens
+                        and (key is None or int(key.shape[0]) == num_tokens)
+                        and head_size > 0
+                        and head_size % 8 == 0
+                    )
                     is_fp16 = query.dtype == torch.float16 and cos_sin.dtype == torch.float16
                     if key is not None:
                         is_fp16 = is_fp16 and (key.dtype == torch.float16)
-                    inner_contig = query.stride(-1) == 1 and (
-                        key is None or key.stride(-1) == 1
+                    same_dev = (
+                        _same_device(query, positions)
+                        and _same_device(query, cos_sin)
+                        and _same_device(query, key)
+                    )
+                    pos_contig = (
+                        positions.is_contiguous()
+                        if hasattr(positions, "is_contiguous")
+                        else True
+                    )
+                    inner_contig = (
+                        shapes_ok
+                        and same_dev
+                        and _strides_esimd_ok(query)
+                        and (key is None or _strides_esimd_ok(key))
+                        and cos_sin.is_contiguous()
+                        and pos_contig
+                        and _is_16b_aligned(query, key, cos_sin, positions)
                     )
                     if (
                         select_rotary_backend(
                             num_tokens,
                             rot_dim,
-                            int(self.head_size),
+                            head_size,
                             is_fp16=is_fp16,
-                            is_contiguous=inner_contig and cos_sin.is_contiguous(),
+                            is_contiguous=inner_contig,
                         )
                         == "a7x0_esimd_rope"
                     ):
@@ -307,7 +454,7 @@ def install_runtime_dispatch_fallbacks() -> None:
                             positions,
                             query,
                             key,
-                            int(self.head_size),
+                            head_size,
                             cos_sin,
                             bool(self.is_neox_style),
                         )
@@ -360,7 +507,8 @@ def _guard_xpu_classmethod(
 
 def install_quant_and_moe_oracle_fallbacks() -> None:
     """Ensure FP8/MXFP4/MXFP8 linear kernels & MoE oracles degrade cleanly on DG2."""
-    # 1. Gate XPU & native torch._scaled_mm FP8 linear kernels (keep W8A16 intact)
+    # 1. Gate XPU, native torch._scaled_mm, and Triton block-scaled FP8 linear kernels
+    #    (keep XPUW8A16FP8LinearKernel intact for static per-tensor/channel W8A16)
     try:
         from vllm.model_executor.kernels.linear.scaled_mm import xpu as smm_xpu
 
@@ -397,6 +545,16 @@ def install_quant_and_moe_oracle_fallbacks() -> None:
         )
     except Exception as exc:  # pragma: no cover
         logger.debug("Skipping runtime scaled_mm.pytorch hook: %s", exc)
+
+    try:
+        from vllm.model_executor.kernels.linear.scaled_mm import triton as smm_triton
+
+        _guard_xpu_classmethod(
+            smm_triton.TritonFp8BlockScaledMMKernel,
+            "TritonFp8BlockScaledMM requires hardware FP8 (disabled on Arc A7X0 / DG2).",
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime scaled_mm.triton hook: %s", exc)
 
     # 2. Gate XPU & Torch MXFP4 / MXFP8 linear kernels (fallback to Emulation)
     try:
@@ -439,7 +597,7 @@ def install_quant_and_moe_oracle_fallbacks() -> None:
     except Exception as exc:  # pragma: no cover
         logger.debug("Skipping runtime mxfp8.pytorch hook: %s", exc)
 
-    # 3. Gate MoE FP8 / MXFP4 backend priority & XPUExperts on SYCL-TLA
+    # 3. Gate MoE FP8 / WNA16 / MXFP4 backend priority & XPUExperts on SYCL-TLA
     try:
         from vllm.model_executor.layers.fused_moe.experts import xpu_moe
 
@@ -492,6 +650,28 @@ def install_quant_and_moe_oracle_fallbacks() -> None:
         logger.debug("Skipping runtime fp8 MoE priority hook: %s", exc)
 
     try:
+        from vllm.model_executor.layers.fused_moe.oracle import int_wna16 as moe_wna16
+
+        if hasattr(moe_wna16, "_get_priority_backends") and not getattr(
+            moe_wna16._get_priority_backends, "_is_a7x0_wrapped", False
+        ):
+            orig_wna16_prio = moe_wna16._get_priority_backends
+
+            def _a7x0_wna16_priority_backends():
+                from vllm.platforms import current_platform
+
+                if current_platform.is_xpu() and not getattr(
+                    current_platform, "supports_sycl_tla", lambda: True
+                )():
+                    return [moe_wna16.WNA16MoEBackend.TRITON]
+                return orig_wna16_prio()
+
+            _a7x0_wna16_priority_backends._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            moe_wna16._get_priority_backends = _a7x0_wna16_priority_backends
+    except Exception as exc:  # pragma: no cover
+        logger.debug("Skipping runtime int_wna16 MoE priority hook: %s", exc)
+
+    try:
         from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as moe_mxfp4
 
         if hasattr(moe_mxfp4, "_get_priority_backends") and not getattr(
@@ -510,6 +690,50 @@ def install_quant_and_moe_oracle_fallbacks() -> None:
 
             _a7x0_mxfp4_priority_backends._is_a7x0_wrapped = True  # type: ignore[attr-defined]
             moe_mxfp4._get_priority_backends = _a7x0_mxfp4_priority_backends
+
+        if hasattr(moe_mxfp4, "_get_priority_backends_for_gpt_oss") and not getattr(
+            moe_mxfp4._get_priority_backends_for_gpt_oss, "_is_a7x0_wrapped", False
+        ):
+            orig_gpt_oss_prio = moe_mxfp4._get_priority_backends_for_gpt_oss
+
+            def _a7x0_gpt_oss_mxfp4_priority_backends():
+                from vllm.platforms import current_platform
+
+                if current_platform.is_xpu() and not getattr(
+                    current_platform, "supports_sycl_tla", lambda: True
+                )():
+                    return [moe_mxfp4.Mxfp4MoeBackend.EMULATION]
+                return orig_gpt_oss_prio()
+
+            _a7x0_gpt_oss_mxfp4_priority_backends._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            moe_mxfp4._get_priority_backends_for_gpt_oss = (
+                _a7x0_gpt_oss_mxfp4_priority_backends
+            )
+
+        if hasattr(moe_mxfp4, "select_mxfp4_moe_backend") and not getattr(
+            moe_mxfp4.select_mxfp4_moe_backend, "_is_a7x0_wrapped", False
+        ):
+            orig_select_mxfp4 = moe_mxfp4.select_mxfp4_moe_backend
+
+            def _a7x0_select_mxfp4_moe_backend(config, activation_key=None):
+                from vllm.platforms import current_platform
+
+                backend, kernel_cls = orig_select_mxfp4(
+                    config, activation_key=activation_key
+                )
+                if (
+                    current_platform.is_xpu()
+                    and not getattr(current_platform, "supports_sycl_tla", lambda: True)()
+                    and backend == moe_mxfp4.Mxfp4MoeBackend.XPU
+                ):
+                    raise ValueError(
+                        "MXFP4 MoE XPU SYCL-TLA backend is unsupported on Intel Arc "
+                        "A7X0 (DG2 / Xe-HPG)."
+                    )
+                return backend, kernel_cls
+
+            _a7x0_select_mxfp4_moe_backend._is_a7x0_wrapped = True  # type: ignore[attr-defined]
+            moe_mxfp4.select_mxfp4_moe_backend = _a7x0_select_mxfp4_moe_backend
     except Exception as exc:  # pragma: no cover
         logger.debug("Skipping runtime mxfp4 MoE priority hook: %s", exc)
 
@@ -534,6 +758,7 @@ def select_silu_and_mul_backend(
         and is_contiguous
         and 1 <= num_tokens <= 8
         and hidden_d >= 16
+        and hidden_d % 8 == 0
         and hasattr(torch.ops, "_a7x0_C")
         and hasattr(torch.ops._a7x0_C, "esimd_silu_and_mul")
     ):
@@ -561,9 +786,9 @@ def select_rotary_backend(
         and is_fp16
         and is_contiguous
         and 1 <= num_tokens <= 8
-        and rotary_dim >= 2
+        and rotary_dim >= 16
         and rotary_dim <= min(head_size, 256)
-        and (rotary_dim % 2 == 0)
+        and (rotary_dim % 16 == 0)
         and hasattr(torch.ops, "_a7x0_C")
         and hasattr(torch.ops._a7x0_C, "esimd_rotary_embedding")
     ):
@@ -580,7 +805,7 @@ def a7x0_silu_and_mul(x: torch.Tensor) -> torch.Tensor:
             num_tokens,
             hidden_d,
             is_fp16=(x.dtype == torch.float16),
-            is_contiguous=x.is_contiguous(),
+            is_contiguous=(x.is_contiguous() and _is_16b_aligned(x)),
         )
         == "a7x0_esimd_silu_mul"
     ):
@@ -602,9 +827,11 @@ def register_silu_and_mul_oot_override() -> bool:
         logger.debug("Skipping SiluAndMul OOT registration: %s", exc)
         return False
 
-    reg_name = "silu_and_mul"
+    reg_name = "SiluAndMul"
     if reg_name in op_registry_oot:
         return True
+
+    orig_op_name = getattr(SiluAndMul, "name", "silu_and_mul")
 
     @CustomOp.register_oot(name=reg_name)
     class SiluAndMulA7X0(SiluAndMul):
@@ -618,7 +845,7 @@ def register_silu_and_mul_oot_override() -> bool:
                     num_tokens,
                     d,
                     is_fp16=(x.dtype == torch.float16),
-                    is_contiguous=x.is_contiguous(),
+                    is_contiguous=(x.is_contiguous() and _is_16b_aligned(x)),
                 )
                 == "a7x0_esimd_silu_mul"
             ):
@@ -627,6 +854,8 @@ def register_silu_and_mul_oot_override() -> bool:
                 return torch.ops._a7x0_C.esimd_silu_and_mul(x, out)
             return super().forward_xpu(x)
 
+    # Preserve upstream CustomOp registry name so `-cc.custom_ops +silu_and_mul` matches
+    SiluAndMulA7X0.name = orig_op_name
     logger.info_once("Arc A7X0: registered SiluAndMulA7X0 OOT ESIMD decode dispatcher.")
     return True
 
@@ -641,9 +870,11 @@ def register_rmsnorm_oot_override() -> bool:
         logger.debug("Skipping RMSNorm OOT registration: %s", exc)
         return False
 
-    reg_name = "rms_norm"
+    reg_name = "RMSNorm"
     if reg_name in op_registry_oot:
         return True
+
+    orig_op_name = getattr(RMSNorm, "name", "rms_norm")
 
     @CustomOp.register_oot(name=reg_name)
     class RMSNormA7X0(RMSNorm):
@@ -662,11 +893,24 @@ def register_rmsnorm_oot_override() -> bool:
             has_var_override = (
                 getattr(self, "variance_size_override", None) is not None
             )
+            w = (
+                self.weight.data
+                if (
+                    getattr(self, "pass_weight_add", True)
+                    if residual is not None
+                    else getattr(self, "pass_weight", True)
+                )
+                else None
+            )
             is_fp16 = x.dtype == torch.float16 and (
                 residual is None or residual.dtype == torch.float16
             )
-            is_contig = x.is_contiguous() and (
-                residual is None or residual.is_contiguous()
+            is_contig = (
+                x.is_contiguous()
+                and (residual is None or residual.is_contiguous())
+                and _same_device(x, residual)
+                and _is_16b_aligned(x, residual)
+                and _is_weight_esimd_compatible(w, hidden_size, x)
             )
             if (
                 select_rmsnorm_backend(
@@ -679,15 +923,15 @@ def register_rmsnorm_oot_override() -> bool:
                 == "a7x0_esimd_rmsnorm"
             ):
                 if residual is not None:
-                    w = self.weight.data if getattr(self, "pass_weight_add", True) else None
                     return a7x0_fused_add_rms_norm(
                         x, residual, w, eps=self.variance_epsilon
                     )
-                w = self.weight.data if getattr(self, "pass_weight", True) else None
                 return a7x0_rms_norm(x, w, eps=self.variance_epsilon)
 
             return super().forward_xpu(x, residual)
 
+    # Preserve upstream CustomOp registry name so `-cc.custom_ops +rms_norm` matches
+    RMSNormA7X0.name = orig_op_name
     logger.info_once("Arc A7X0: registered RMSNormA7X0 OOT ESIMD decode dispatcher.")
     return True
 
@@ -696,6 +940,10 @@ def register_all_a7x0_ops() -> None:
     global _ROUTING_REGISTERED
     if _ROUTING_REGISTERED:
         return
+
+    from .platform import install_a7x0_memory_accounting
+
+    install_a7x0_memory_accounting()
 
     try:
         import vllm_intel_a7x0._a7x0_C  # noqa: F401

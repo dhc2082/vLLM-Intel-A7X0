@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -26,6 +26,33 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_FLOAT16_NOT_SUPPORTED_MODELS = frozenset(
+    {
+        "gemma2",
+        "gemma3",
+        "gemma3_text",
+        "glm4",
+    }
+)
+
+_DG2_UNSUPPORTED_QUANT_METHODS = frozenset(
+    {
+        "fp8",
+        "deepseek_v4_fp8",
+        "mxfp4",
+        "mxfp8",
+        "fp8_per_tensor",
+        "fp8_per_block",
+        "fp8_per_channel",
+        "gpt_oss_mxfp4",
+        "modelopt",
+        "modelopt_fp4",
+        "modelopt_mxfp8",
+        "online",
+        "fp_quant",
+    }
+)
+
 
 def _env_flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() in (
@@ -33,6 +60,81 @@ def _env_flag(name: str, default: str = "0") -> bool:
         "true",
         "yes",
         "on",
+    )
+
+
+def _norm_enum_or_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "value"):
+        value = value.value
+    return str(value).strip().lower().split(".")[-1]
+
+
+def _parse_xpu_device_index(device: int | str | torch.device | None) -> int:
+    if isinstance(device, bool):
+        raise TypeError(
+            f"device must be int, str, torch.device, or None, got {type(device)}"
+        )
+    if device is None:
+        return (
+            int(torch.xpu.current_device())
+            if hasattr(torch, "xpu") and hasattr(torch.xpu, "current_device")
+            else 0
+        )
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"Invalid XPU device index: {device}")
+        return device
+    if isinstance(device, str):
+        dev_str = device.strip()
+        if dev_str == "xpu":
+            return (
+                int(torch.xpu.current_device())
+                if hasattr(torch, "xpu") and hasattr(torch.xpu, "current_device")
+                else 0
+            )
+        if dev_str.startswith("xpu:"):
+            parts = dev_str.split(":")
+            if len(parts) != 2 or not parts[1]:
+                raise RuntimeError(f"Invalid XPU device string format: '{device}'")
+            try:
+                idx = int(parts[1])
+            except ValueError as err:
+                raise RuntimeError(
+                    f"Invalid XPU device index in '{device}'"
+                ) from err
+            if idx < 0:
+                raise ValueError(f"Invalid XPU device index: {idx}")
+            return idx
+        raise RuntimeError(f"Expected 'xpu' device string, got '{device}'")
+    dev_type = getattr(device, "type", None)
+    if dev_type is not None:
+        if dev_type != "xpu":
+            raise RuntimeError(f"Expected 'xpu' device, got '{dev_type}'")
+        dev_index = getattr(device, "index", None)
+        if dev_index is None:
+            return (
+                int(torch.xpu.current_device())
+                if hasattr(torch, "xpu") and hasattr(torch.xpu, "current_device")
+                else 0
+            )
+        if isinstance(dev_index, bool) or not isinstance(dev_index, int) or dev_index < 0:
+            raise ValueError(f"Invalid XPU device index: {dev_index!r}")
+        return dev_index
+    raise TypeError(
+        f"device must be int, str, torch.device, or None, got {type(device)}"
+    )
+
+
+def _is_valid_mem_pair(pair: Any) -> bool:
+    return (
+        isinstance(pair, (tuple, list))
+        and len(pair) == 2
+        and isinstance(pair[0], int)
+        and not isinstance(pair[0], bool)
+        and isinstance(pair[1], int)
+        and not isinstance(pair[1], bool)
     )
 
 
@@ -50,28 +152,39 @@ def install_a7x0_memory_accounting() -> None:
     def a7x0_get_mem_info(
         device: int | str | torch.device | None = None,
     ) -> tuple[int, int]:
-        free, total = (
-            orig_get_mem(device)
-            if callable(orig_get_mem)
-            else torch.xpu.mem_get_info(device)
-        )
-        if hasattr(torch.xpu, "mem_get_info"):
-            dev_idx = (
-                torch.xpu.current_device()
-                if device is None
-                else (
-                    device.index
-                    if isinstance(device, torch.device) and device.index is not None
-                    else int(str(device).split(":")[-1])
-                    if isinstance(device, str) and ":" in device
-                    else (device if isinstance(device, int) else torch.xpu.current_device())
-                )
+        dev_idx = _parse_xpu_device_index(device)
+
+        orig_pair: tuple[int, int] | None = None
+        orig_exc: Exception | None = None
+        if callable(orig_get_mem):
+            try:
+                candidate = orig_get_mem(device)
+                if _is_valid_mem_pair(candidate):
+                    orig_pair = (int(candidate[0]), int(candidate[1]))
+            except Exception as exc:
+                orig_exc = exc
+
+        if hasattr(torch, "xpu") and hasattr(torch.xpu, "mem_get_info"):
+            native_free_raw, native_total_raw = torch.xpu.mem_get_info(dev_idx)
+            native_free, native_total = int(native_free_raw), int(native_total_raw)
+            if orig_pair is not None and orig_pair[1] > 0:
+                free, total = orig_pair
+                if native_total > 0:
+                    free = min(free, native_free) if native_free >= 0 else free
+                    total = native_total
+                return free, total
+            if native_total > 0 or orig_pair is None:
+                return native_free, native_total
+
+        if orig_pair is not None:
+            return orig_pair
+        if orig_exc is not None:
+            raise orig_exc
+        if callable(orig_get_mem):
+            raise RuntimeError(
+                "torch.accelerator.get_memory_info returned invalid memory pair"
             )
-            native_free, native_total = torch.xpu.mem_get_info(dev_idx)
-            if native_total > 0:
-                free = min(free, native_free) if free > 0 else native_free
-                total = native_total
-        return free, total
+        raise RuntimeError("No XPU memory query backend available")
 
     a7x0_get_mem_info._is_a7x0_wrapped = True  # type: ignore[attr-defined]
     torch.accelerator.get_memory_info = a7x0_get_mem_info
@@ -89,7 +202,7 @@ class ArcA7X0Platform(XPUPlatform):
     - Routes Qwen GatedDeltaNet to FLA Triton and adapts MoE/W4A16/FP16 GEMV dispatch.
     """
 
-    # Alchemist DG2 supports INT4/W4A16 via oneDNN & Triton, not hardware FP8/FP4
+    # Alchemist DG2 supports INT4/W4A16 via oneDNN & Triton, and static FP8 W8A16 via oneDNN
     supported_quantization: list[str] = [
         "awq",
         "gptq",
@@ -99,6 +212,31 @@ class ArcA7X0Platform(XPUPlatform):
         "inc",
         "compressed-tensors",
     ]
+
+    additional_env_vars: list[str] = [
+        "ZE_ENABLE_PCI_ID_ORDERING",
+        "ZE_AFFINITY_MASK",
+        "CCL_ATL_TRANSPORT",
+        "CCL_ZE_ENABLE",
+        "CCL_ZE_IPC_EXCHANGE",
+        "VLLM_A7X0_FORCE_ENABLE",
+        "VLLM_A7X0_AUTO_FP16",
+        "VLLM_A7X0_USE_CUSTOM_ATTN",
+        "VLLM_A7X0_ENABLE_ESIMD_GEMV",
+        "VLLM_A7X0_ESIMD_RMSNORM",
+        "VLLM_A7X0_ESIMD_ACT_ROPE",
+        "VLLM_A7X0_ESIMD_CUSTOM_OPS",
+        "VLLM_A7X0_ENABLE_XPU_GRAPH",
+        "VLLM_A7X0_STRICT_BACKEND",
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        install_a7x0_memory_accounting()
+
+    @property
+    def supported_dtypes(self) -> list[torch.dtype]:
+        return [torch.float16, torch.float32]
 
     @classmethod
     def is_xe_hpg(cls) -> bool:
@@ -119,6 +257,247 @@ class ArcA7X0Platform(XPUPlatform):
     @classmethod
     def supports_fp64(cls) -> bool:
         return False
+
+    @classmethod
+    def verify_model_arch(cls, model_arch: str) -> None:
+        if not model_arch:
+            return
+        norm = str(model_arch).strip().lower()
+        if norm in _FLOAT16_NOT_SUPPORTED_MODELS or any(
+            token in norm for token in ("gemma2", "gemma3", "glm4")
+        ):
+            logger.warning_once(
+                "Model architecture '%s' is primarily validated for bfloat16 and may "
+                "experience float16 overflow/NaNs on Intel Arc A7X0 (DG2).",
+                model_arch,
+            )
+
+    @classmethod
+    def verify_quantization(cls, quant: str) -> None:
+        if not quant:
+            return
+        q_norm = str(quant).strip().lower()
+        if q_norm in _DG2_UNSUPPORTED_QUANT_METHODS or (
+            cls.supported_quantization and quant not in cls.supported_quantization
+        ):
+            raise ValueError(
+                f"Quantization method {quant!r} is not supported on Intel Arc A7X0 "
+                "(DG2 / Xe-HPG): DG2 lacks hardware FP8/FP4 XMX support. Supported "
+                f"methods: {cls.supported_quantization} (W4A16 / FP16 / static FP8 W8A16)."
+            )
+
+    @classmethod
+    def _validate_a7x0_kv_and_quant(cls, vllm_config: "VllmConfig") -> None:
+        cache_config = getattr(vllm_config, "cache_config", None)
+        kv_cache_dtype = (
+            getattr(cache_config, "cache_dtype", None)
+            if cache_config is not None
+            else None
+        )
+        if isinstance(kv_cache_dtype, str):
+            kv_low = kv_cache_dtype.strip().lower()
+            if kv_low.startswith("fp8"):
+                raise ValueError(
+                    f"KV cache dtype {kv_cache_dtype!r} is not supported on Intel Arc "
+                    "A7X0 (DG2 / Xe-HPG): DG2 lacks native FP8 hardware. Use "
+                    "'--kv-cache-dtype auto' or 'float16'."
+                )
+            if kv_low in ("bfloat16", "bf16"):
+                raise ValueError(
+                    f"KV cache dtype {kv_cache_dtype!r} is not supported on Intel Arc "
+                    "A7X0 (DG2 / Xe-HPG): DG2 has known bfloat16 accuracy/XMX issues. "
+                    "Use '--kv-cache-dtype auto' or 'float16'."
+                )
+
+        model_config = getattr(vllm_config, "model_config", None)
+        quant_method = (
+            getattr(model_config, "quantization", None)
+            if model_config is not None
+            else None
+        )
+        if quant_method:
+            cls.verify_quantization(str(quant_method))
+
+        quant_config = getattr(vllm_config, "quant_config", None)
+        hf_cfg = (
+            getattr(model_config, "hf_config", None)
+            if model_config is not None
+            else None
+        )
+        arch_cfg = (
+            getattr(model_config, "model_arch_config", None)
+            if model_config is not None
+            else None
+        )
+        raw_qcfg = getattr(hf_cfg, "quantization_config", None) or getattr(
+            arch_cfg, "quantization_config", None
+        )
+        is_moe = bool(getattr(model_config, "is_moe", False))
+
+        qcfg_name = ""
+        if quant_config is not None and callable(getattr(quant_config, "get_name", None)):
+            qcfg_name = _norm_enum_or_str(quant_config.get_name())
+        raw_qmethod = (
+            _norm_enum_or_str(raw_qcfg.get("quant_method"))
+            if isinstance(raw_qcfg, dict)
+            else ""
+        )
+
+        # Reject INC MXFP4/MXFP8, INC block-wise FP8, and INC W4A8 on DG2
+        if qcfg_name == "inc" or raw_qmethod in ("inc", "auto_round", "auto-round"):
+            data_type = _norm_enum_or_str(
+                getattr(quant_config, "data_type", None)
+                or (raw_qcfg.get("data_type") if isinstance(raw_qcfg, dict) else None)
+            )
+            packing_format = _norm_enum_or_str(
+                getattr(quant_config, "packing_format", None)
+                or (
+                    raw_qcfg.get("packing_format")
+                    if isinstance(raw_qcfg, dict)
+                    else None
+                )
+            )
+            if "mx_fp" in data_type or "llm_compressor" in packing_format:
+                raise ValueError(
+                    "INC MXFP4/MXFP8 quantization is not supported on Intel Arc A7X0 "
+                    "(DG2 / Xe-HPG). Use INC INT4 (W4A16) instead."
+                )
+            if data_type in ("fp", "fp8") or "auto_round:fp8" in packing_format:
+                raise ValueError(
+                    "INC block-wise FP8 quantization is not supported on Intel Arc A7X0 "
+                    "(DG2 / Xe-HPG): DG2 lacks hardware FP8 XMX. Use W4A16 or static FP8 W8A16."
+                )
+
+            if os.environ.get("VLLM_XPU_INC_WNA16_BACKEND", "").strip().lower() == "w4a8":
+                raise ValueError(
+                    "INC W4A8 (`VLLM_XPU_INC_WNA16_BACKEND=w4a8`) is not supported on "
+                    "Intel Arc A7X0 (DG2 / Xe-HPG). Use INT4 W4A16 instead."
+                )
+
+            weight_bits = getattr(quant_config, "weight_bits", None) or (
+                raw_qcfg.get("bits") or raw_qcfg.get("weight_bits")
+                if isinstance(raw_qcfg, dict)
+                else None
+            )
+            act_bits = getattr(quant_config, "act_bits", None) or (
+                raw_qcfg.get("act_bits") if isinstance(raw_qcfg, dict) else None
+            )
+            act_dtype = _norm_enum_or_str(
+                getattr(quant_config, "act_data_type", None)
+                or (
+                    raw_qcfg.get("act_data_type")
+                    if isinstance(raw_qcfg, dict)
+                    else None
+                )
+            )
+            if weight_bits == 4 and (
+                act_bits == 8 or act_dtype in ("int", "int8", "fp", "fp8")
+            ):
+                raise ValueError(
+                    "INC W4A8 quantization is not supported on Intel Arc A7X0 "
+                    "(DG2 / Xe-HPG). Use INT4 W4A16 instead."
+                )
+            extra_cfg = getattr(quant_config, "extra_config", None) or (
+                raw_qcfg.get("extra_config") if isinstance(raw_qcfg, dict) else None
+            )
+            if isinstance(extra_cfg, dict):
+                for layer_cfg in extra_cfg.values():
+                    if not isinstance(layer_cfg, dict):
+                        continue
+                    lw_bits = layer_cfg.get("bits", weight_bits)
+                    la_bits = layer_cfg.get("act_bits")
+                    la_dtype = _norm_enum_or_str(layer_cfg.get("act_data_type"))
+                    if lw_bits == 4 and (
+                        la_bits == 8 or la_dtype in ("int", "int8", "fp", "fp8")
+                    ):
+                        raise ValueError(
+                            "INC W4A8 layer configuration is not supported on Intel "
+                            "Arc A7X0 (DG2 / Xe-HPG). Use INT4 W4A16 instead."
+                        )
+
+        # Validate compressed-tensors schemes: allow WNA16 & static per-tensor/channel FP8 W8A16;
+        # reject MXFP4/NVFP4/MXFP8, W8A8 FP8, W4A8 FP8, Block-FP8, FP8 MoE, and FP8 KV cache.
+        if qcfg_name == "compressed-tensors" or raw_qmethod == "compressed-tensors":
+            kv_scheme = getattr(quant_config, "kv_cache_scheme", None) or (
+                raw_qcfg.get("kv_cache_scheme") if isinstance(raw_qcfg, dict) else None
+            )
+            if kv_scheme:
+                raise ValueError(
+                    "compressed-tensors FP8 KV cache is not supported on Intel Arc "
+                    "A7X0 (DG2 / Xe-HPG). Use FP16/auto KV cache."
+                )
+            global_fmt = _norm_enum_or_str(
+                getattr(quant_config, "quant_format", None)
+                or (raw_qcfg.get("format") if isinstance(raw_qcfg, dict) else None)
+            )
+            if any(tok in global_fmt for tok in ("mxfp4", "nvfp4", "mxfp8", "w4a4")):
+                raise ValueError(
+                    f"compressed-tensors format {global_fmt!r} is not supported on "
+                    "Intel Arc A7X0 (DG2 / Xe-HPG)."
+                )
+
+            schemes: dict[str, Any] = {}
+            target_scheme_map = getattr(quant_config, "target_scheme_map", None)
+            if isinstance(target_scheme_map, dict):
+                schemes.update(target_scheme_map)
+            elif isinstance(raw_qcfg, dict) and isinstance(
+                raw_qcfg.get("config_groups"), dict
+            ):
+                for grp_name, grp in raw_qcfg["config_groups"].items():
+                    if isinstance(grp, dict):
+                        schemes[str(grp_name)] = grp
+
+            for target_name, scheme in schemes.items():
+                if not isinstance(scheme, dict):
+                    continue
+                scheme_fmt = _norm_enum_or_str(scheme.get("format"))
+                if any(tok in scheme_fmt for tok in ("mxfp4", "nvfp4", "mxfp8", "w4a4")):
+                    raise ValueError(
+                        f"compressed-tensors format {scheme_fmt!r} on target "
+                        f"{target_name!r} is not supported on Intel Arc A7X0 (DG2)."
+                    )
+                w_arg = scheme.get("weights")
+                a_arg = scheme.get("input_activations")
+
+                def _arg_field(arg: Any, key: str, default: Any = None) -> Any:
+                    if arg is None:
+                        return default
+                    if isinstance(arg, dict):
+                        return arg.get(key, default)
+                    return getattr(arg, key, default)
+
+                w_type = _norm_enum_or_str(_arg_field(w_arg, "type"))
+                w_bits = _arg_field(w_arg, "num_bits")
+                w_strat = _norm_enum_or_str(_arg_field(w_arg, "strategy"))
+                w_block = _arg_field(w_arg, "block_structure")
+                a_type = _norm_enum_or_str(_arg_field(a_arg, "type"))
+
+                if w_type == "float" and w_bits == 4:
+                    raise ValueError(
+                        "compressed-tensors 4-bit float (FP4/MXFP4) is not supported "
+                        "on Intel Arc A7X0 (DG2 / Xe-HPG)."
+                    )
+                if a_type == "float":
+                    raise ValueError(
+                        "compressed-tensors floating-point activation quantization "
+                        "(W8A8 FP8 / W4A8 FP8 / MXFP) is not supported on Intel Arc "
+                        "A7X0 (DG2 / Xe-HPG). Use W4A16 or static FP8 W8A16."
+                    )
+                if w_type == "float" and w_bits == 8:
+                    if w_strat == "block" or w_block is not None:
+                        raise ValueError(
+                            "compressed-tensors block-wise FP8 is not supported on "
+                            "Intel Arc A7X0 (DG2 / Xe-HPG). Use W4A16 or static "
+                            "per-tensor/per-channel FP8 W8A16."
+                        )
+                    t_low = str(target_name).lower()
+                    if is_moe and (
+                        "linear" in t_low or "moe" in t_low or "expert" in t_low
+                    ):
+                        raise ValueError(
+                            "FP8 MoE quantization is not supported on Intel Arc A7X0 "
+                            "(DG2 / Xe-HPG). Use W4A16 MoE instead."
+                        )
 
     @classmethod
     def check_if_supports_dtype(cls, dtype: torch.dtype) -> None:
@@ -167,6 +546,14 @@ class ArcA7X0Platform(XPUPlatform):
 
         model_config = getattr(vllm_config, "model_config", None)
         if model_config is not None:
+            hf_cfg = getattr(model_config, "hf_config", None)
+            model_type = getattr(hf_cfg, "model_type", None)
+            if isinstance(model_type, str) and model_type:
+                cls.verify_model_arch(model_type)
+            arch = getattr(model_config, "architecture", None)
+            if isinstance(arch, str) and arch:
+                cls.verify_model_arch(arch)
+
             # Auto-coerce HF config bfloat16 -> float16 unless user disables auto-coercion
             if getattr(model_config, "dtype", None) == torch.bfloat16:
                 if _env_flag("VLLM_A7X0_AUTO_FP16", default="1"):
@@ -187,6 +574,8 @@ class ArcA7X0Platform(XPUPlatform):
                     "Required aspect fp64 RuntimeError."
                 )
                 model_config.use_fp64_gumbel = False
+
+        cls._validate_a7x0_kv_and_quant(vllm_config)
 
         # Force GatedDeltaNet to FLA Triton path instead of Xe2 SYCL-TLA
         additional_config = getattr(vllm_config, "additional_config", None)
@@ -249,9 +638,22 @@ class ArcA7X0Platform(XPUPlatform):
                         num_layers,
                     )
 
+        super().check_and_update_config(vllm_config)
+
+        # Optional opt-in to enable ESIMD RMSNorm / SiluAndMul OOT ops under Inductor
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        if (
+            _env_flag("VLLM_A7X0_ESIMD_CUSTOM_OPS", default="0")
+            and compilation_config is not None
+        ):
+            custom_ops = getattr(compilation_config, "custom_ops", None)
+            if isinstance(custom_ops, list):
+                for op_name in ("rms_norm", "silu_and_mul"):
+                    if f"+{op_name}" not in custom_ops and f"-{op_name}" not in custom_ops:
+                        custom_ops.append(f"+{op_name}")
+
         # XPU Graph guard: DG2 has known corruption/crash issues under static XPU graphs;
         # disable cudagraph_mode by default unless VLLM_A7X0_ENABLE_XPU_GRAPH=1.
-        compilation_config = getattr(vllm_config, "compilation_config", None)
         if not cls.support_static_graph_mode() and compilation_config is not None:
             try:
                 from vllm.config.compilation import CUDAGraphMode
@@ -265,8 +667,6 @@ class ArcA7X0Platform(XPUPlatform):
                     "Set VLLM_A7X0_ENABLE_XPU_GRAPH=1 to opt in experimentally."
                 )
             compilation_config.cudagraph_mode = none_mode
-
-        super().check_and_update_config(vllm_config)
 
         if not cls.support_static_graph_mode() and compilation_config is not None:
             try:

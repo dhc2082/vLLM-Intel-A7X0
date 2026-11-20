@@ -177,8 +177,24 @@ try:
                 num_actual_tokens = attn_metadata.num_actual_tokens
                 num_seqs = int(attn_metadata.seq_lens.shape[0])
                 if num_actual_tokens == num_seqs:
-                    kv_t = kv_cache.transpose(1, 2)
-                    key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
+                    if (
+                        getattr(self, "head_size_v", self.head_size) == self.head_size
+                        and kv_cache.shape[-1] == 2 * self.head_size
+                    ):
+                        kv_t = kv_cache.transpose(1, 2)
+                        key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
+                    else:
+                        return super().forward(
+                            layer,
+                            query,
+                            key,
+                            value,
+                            kv_cache,
+                            attn_metadata,
+                            output,
+                            output_scale=output_scale,
+                            output_block_scale=output_block_scale,
+                        )
                     q_slice = query[:num_actual_tokens]
                     out_slice = output[:num_actual_tokens]
                     if should_use_custom_paged_attn(
@@ -229,7 +245,10 @@ try:
 
         @staticmethod
         def get_name() -> str:
-            return "A7X0_PAGED_ATTN"
+            # Keep TRITON_ATTN identifier so upstream Attention.__init__
+            # invariants (e.g. chunk_lookback > -1) pass while routing via
+            # A7X0AttentionImpl.
+            return "TRITON_ATTN"
 
         @staticmethod
         def get_impl_cls() -> type[A7X0AttentionImpl]:

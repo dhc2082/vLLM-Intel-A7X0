@@ -43,8 +43,10 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
 
         # Verify ALL patched vLLM Python files still parse cleanly when applied sequentially
         patched_rel_files = [
+            "vllm/triton_utils/tensor_descriptor.py",
             "vllm/v1/attention/backends/triton_attn.py",
             "vllm/v1/attention/ops/triton_unified_attention.py",
+            "vllm/v1/attention/ops/triton_reshape_and_cache_flash.py",
             "vllm/model_executor/layers/fused_moe/fused_moe.py",
             "vllm/model_executor/layers/fused_moe/utils.py",
             "vllm/model_executor/layers/fused_moe/experts/xpu_moe.py",
@@ -53,12 +55,15 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             "vllm/model_executor/layers/fused_moe/oracle/fp8.py",
             "vllm/model_executor/layers/fused_moe/oracle/mxfp4.py",
             "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a4_mxfp4.py",
+            "vllm/model_executor/layers/quantization/inc/schemes/inc_mxfp4_moe.py",
             "vllm/platforms/xpu.py",
             "vllm/distributed/parallel_state.py",
+            "vllm/utils/torch_utils.py",
             "vllm/model_executor/layers/utils.py",
             "vllm/model_executor/kernels/linear/mixed_precision/xpu.py",
             "vllm/model_executor/kernels/linear/scaled_mm/xpu.py",
             "vllm/model_executor/kernels/linear/scaled_mm/pytorch.py",
+            "vllm/model_executor/kernels/linear/scaled_mm/triton.py",
             "vllm/model_executor/kernels/linear/mxfp4/xpu.py",
             "vllm/model_executor/kernels/linear/mxfp4/pytorch.py",
             "vllm/model_executor/kernels/linear/mxfp8/xpu.py",
@@ -189,6 +194,36 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(res_tracked.returncode, 0)
+
+    def test_stage_b_patch_invariants_and_oot_keys(self) -> None:
+        patch_0001 = (ROOT_DIR / "patches" / "vllm" / "0001-a7x0-triton-td-and-moe-guard.patch").read_text(encoding="utf-8")
+        patch_0002 = (ROOT_DIR / "patches" / "vllm" / "0002-a7x0-memory-allreduce-and-linear.patch").read_text(encoding="utf-8")
+        patch_0003 = (ROOT_DIR / "patches" / "vllm" / "0003-a7x0-triton-grf-configs.patch").read_text(encoding="utf-8")
+        patch_0005 = (ROOT_DIR / "patches" / "vllm" / "0005-a7x0-quant-and-moe-fp8-mxfp-guards.patch").read_text(encoding="utf-8")
+
+        self.assertIn("vllm/triton_utils/tensor_descriptor.py", patch_0001)
+        self.assertIn("supports_triton_2d_block_io", patch_0001)
+
+        self.assertIn("is_xe_hpg", patch_0002)
+        self.assertNotIn("if current_platform.is_xpu():\n+        tensor = tensor.clone()", patch_0002)
+        self.assertIn("vllm/utils/torch_utils.py", patch_0002)
+        self.assertIn("prepare_w4a16_esimd_cache", patch_0002)
+
+        self.assertNotIn("dg2_block_m", patch_0003)
+
+        self.assertIn("scaled_mm/triton.py", patch_0005)
+        self.assertIn("TritonFp8BlockScaledMM", patch_0005)
+        self.assertIn("supports_kv_cache_dtype", patch_0005)
+        self.assertIn("triton_reshape_and_cache_flash.py", patch_0005)
+        self.assertIn("_get_priority_backends_for_gpt_oss", patch_0005)
+        self.assertIn("inc_mxfp4_moe.py", patch_0005)
+
+        ops_txt = (ROOT_DIR / "python" / "vllm_intel_a7x0" / "ops_routing.py").read_text(encoding="utf-8")
+        self.assertIn('reg_name = "SiluAndMul"', ops_txt)
+        self.assertIn('reg_name = "RMSNorm"', ops_txt)
+        self.assertNotIn('reg_name = "silu_and_mul"', ops_txt)
+        self.assertNotIn('reg_name = "rms_norm"', ops_txt)
+        self.assertIn("RotaryEmbedding", ops_txt)
 
 
 if __name__ == "__main__":

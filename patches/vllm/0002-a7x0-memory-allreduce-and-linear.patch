@@ -10,7 +10,7 @@
 +    if hasattr(torch.xpu, "mem_get_info"):
 +        native_free, native_total = torch.xpu.mem_get_info(device)
 +        if native_total > 0:
-+            free = min(free, native_free) if free > 0 else native_free
++            free = min(free, native_free) if total > 0 else native_free
 +            total = native_total
  
      return free, total
@@ -23,9 +23,24 @@
          raise ValueError(f"Group {group_name} is destroyed.")
 +    from vllm.platforms import current_platform
 +
-+    if current_platform.is_xpu():
++    if getattr(current_platform, "is_xe_hpg", lambda: False)():
 +        tensor = tensor.clone()
      return group._all_reduce_out_place(tensor)
+ 
+ 
+--- a/vllm/utils/torch_utils.py
++++ b/vllm/utils/torch_utils.py
+@@ -991,6 +991,12 @@
+ 
+ # Supports XPU Graph with PyTorch versions >= 2.11.0.dev for XPU platform
+ def supports_xpu_graph() -> bool:
++    from vllm.platforms import current_platform
++
++    if getattr(current_platform, "is_xe_hpg", lambda: False)() and not getattr(
++        current_platform, "support_static_graph_mode", lambda: True
++    )():
++        return False
+     return is_torch_equal_or_newer("2.11.0.dev")
  
  
 --- a/vllm/model_executor/layers/utils.py
@@ -48,7 +63,21 @@
  
 --- a/vllm/model_executor/kernels/linear/mixed_precision/xpu.py
 +++ b/vllm/model_executor/kernels/linear/mixed_precision/xpu.py
-@@ -98,6 +98,13 @@
+@@ -91,6 +91,13 @@
+         else:
+             weight_zero_point = torch.Tensor([8]).to(torch.int8).to("xpu")
+             replace_parameter(layer, self.w_zp_name, weight_zero_point)
++        if getattr(current_platform, "is_xe_hpg", lambda: False)():
++            try:
++                from vllm_intel_a7x0.linear_dispatch import prepare_w4a16_esimd_cache
++
++                prepare_w4a16_esimd_cache(self, layer)
++            except ImportError:
++                pass
+ 
+     def apply_weights(
+         self,
+@@ -98,6 +105,13 @@
          x: torch.Tensor,
          bias: torch.Tensor | None = None,
      ) -> torch.Tensor:

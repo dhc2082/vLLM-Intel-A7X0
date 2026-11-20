@@ -106,6 +106,15 @@ def _build_quant_stub_modules():
     smm_pt._supports_torch_fp8_scaled_mm = _supports_torch_fp8_scaled_mm
     smm_pt.BlockWiseTorchFP8ScaledMMLinearKernel = BlockWiseTorchFP8ScaledMMLinearKernel
 
+    smm_triton = types.ModuleType("vllm.model_executor.kernels.linear.scaled_mm.triton")
+
+    class TritonFp8BlockScaledMMKernel:
+        @classmethod
+        def is_supported(cls, compute_capability=None):
+            return (True, None) if platforms_pkg.current_platform.is_xpu() else (False, "")
+
+    smm_triton.TritonFp8BlockScaledMMKernel = TritonFp8BlockScaledMMKernel
+
     mxfp4_xpu = types.ModuleType("vllm.model_executor.kernels.linear.mxfp4.xpu")
 
     class XPUMxFp4LinearKernel:
@@ -164,6 +173,18 @@ def _build_quant_stub_modules():
 
     moe_fp8._get_priority_backends = _fp8_get_priority_backends
 
+    class WNA16MoEBackend(Enum):
+        XPU = "XPU"
+        TRITON = "TRITON"
+
+    moe_wna16 = types.ModuleType("vllm.model_executor.layers.fused_moe.oracle.int_wna16")
+    moe_wna16.WNA16MoEBackend = WNA16MoEBackend
+    moe_wna16._get_priority_backends = (
+        lambda: [WNA16MoEBackend.XPU]
+        if platforms_pkg.current_platform.is_xpu()
+        else [WNA16MoEBackend.TRITON]
+    )
+
     moe_mxfp4 = types.ModuleType("vllm.model_executor.layers.fused_moe.oracle.mxfp4")
     moe_mxfp4.Mxfp4MoeBackend = Mxfp4MoeBackend
 
@@ -173,6 +194,11 @@ def _build_quant_stub_modules():
         return [Mxfp4MoeBackend.EMULATION]
 
     moe_mxfp4._get_priority_backends = _mxfp4_get_priority_backends
+    moe_mxfp4._get_priority_backends_for_gpt_oss = _mxfp4_get_priority_backends
+    moe_mxfp4.select_mxfp4_moe_backend = lambda cfg, activation_key=None: (
+        Mxfp4MoeBackend.XPU,
+        object,
+    )
 
     stub_map = {
         "vllm.model_executor.kernels": types.ModuleType("vllm.model_executor.kernels"),
@@ -184,6 +210,7 @@ def _build_quant_stub_modules():
         ),
         "vllm.model_executor.kernels.linear.scaled_mm.xpu": smm_xpu,
         "vllm.model_executor.kernels.linear.scaled_mm.pytorch": smm_pt,
+        "vllm.model_executor.kernels.linear.scaled_mm.triton": smm_triton,
         "vllm.model_executor.kernels.linear.mxfp4": types.ModuleType(
             "vllm.model_executor.kernels.linear.mxfp4"
         ),
@@ -205,6 +232,7 @@ def _build_quant_stub_modules():
             "vllm.model_executor.layers.fused_moe.oracle"
         ),
         "vllm.model_executor.layers.fused_moe.oracle.fp8": moe_fp8,
+        "vllm.model_executor.layers.fused_moe.oracle.int_wna16": moe_wna16,
         "vllm.model_executor.layers.fused_moe.oracle.mxfp4": moe_mxfp4,
     }
     return stub_map
@@ -255,6 +283,7 @@ class TestA7X0QuantAndMoeOracleGuards(unittest.TestCase):
 
         smm_xpu = self._stubs["vllm.model_executor.kernels.linear.scaled_mm.xpu"]
         smm_pt = self._stubs["vllm.model_executor.kernels.linear.scaled_mm.pytorch"]
+        smm_triton = self._stubs["vllm.model_executor.kernels.linear.scaled_mm.triton"]
         mxfp4_xpu = self._stubs["vllm.model_executor.kernels.linear.mxfp4.xpu"]
         mxfp4_pt = self._stubs["vllm.model_executor.kernels.linear.mxfp4.pytorch"]
         mxfp8_xpu = self._stubs["vllm.model_executor.kernels.linear.mxfp8.xpu"]
@@ -263,15 +292,17 @@ class TestA7X0QuantAndMoeOracleGuards(unittest.TestCase):
             "vllm.model_executor.layers.fused_moe.experts.xpu_moe"
         ]
         moe_fp8 = self._stubs["vllm.model_executor.layers.fused_moe.oracle.fp8"]
+        moe_wna16 = self._stubs["vllm.model_executor.layers.fused_moe.oracle.int_wna16"]
         moe_mxfp4 = self._stubs["vllm.model_executor.layers.fused_moe.oracle.mxfp4"]
 
-        # 1. On Arc A7X0 (DG2): W8A8 FP8, block FP8, MXFP4, MXFP8 all report unsupported;
+        # 1. On Arc A7X0 (DG2): W8A8 FP8, block FP8 (XPU/PyTorch/Triton), MXFP4, MXFP8 all report unsupported;
         #    XPUW8A16FP8LinearKernel stays enabled (oneDNN upconverts FP8->FP16).
         platforms_pkg.current_platform = _MockA7X0Platform
         for cls_obj in (
             smm_xpu.XPUW8A8FP8LinearKernel,
             smm_xpu.XPUFp8BlockScaledMMKernel,
             smm_pt.BlockWiseTorchFP8ScaledMMLinearKernel,
+            smm_triton.TritonFp8BlockScaledMMKernel,
             mxfp4_xpu.XPUMxFp4LinearKernel,
             mxfp4_pt.TorchMxFp4LinearKernel,
             mxfp8_xpu.XPUMxFp8LinearKernel,
@@ -289,9 +320,19 @@ class TestA7X0QuantAndMoeOracleGuards(unittest.TestCase):
         fp8_backends = moe_fp8._get_priority_backends(None, None, None)
         self.assertEqual(fp8_backends[0], moe_fp8.Fp8MoeBackend.TRITON)
         self.assertEqual(
+            moe_wna16._get_priority_backends(),
+            [moe_wna16.WNA16MoEBackend.TRITON],
+        )
+        self.assertEqual(
             moe_mxfp4._get_priority_backends(),
             [moe_mxfp4.Mxfp4MoeBackend.EMULATION],
         )
+        self.assertEqual(
+            moe_mxfp4._get_priority_backends_for_gpt_oss(),
+            [moe_mxfp4.Mxfp4MoeBackend.EMULATION],
+        )
+        with self.assertRaises(ValueError):
+            moe_mxfp4.select_mxfp4_moe_backend(None)
 
         # 2. On non-DG2 XPU (e.g. Xe2 / Battlemage): upstream paths stay untouched.
         platforms_pkg.current_platform = _MockXe2XPUPlatform
@@ -299,6 +340,7 @@ class TestA7X0QuantAndMoeOracleGuards(unittest.TestCase):
             smm_xpu.XPUW8A8FP8LinearKernel,
             smm_xpu.XPUFp8BlockScaledMMKernel,
             smm_pt.BlockWiseTorchFP8ScaledMMLinearKernel,
+            smm_triton.TritonFp8BlockScaledMMKernel,
             mxfp4_xpu.XPUMxFp4LinearKernel,
             mxfp4_pt.TorchMxFp4LinearKernel,
             mxfp8_xpu.XPUMxFp8LinearKernel,
@@ -317,8 +359,20 @@ class TestA7X0QuantAndMoeOracleGuards(unittest.TestCase):
             moe_fp8.Fp8MoeBackend.XPU,
         )
         self.assertEqual(
+            moe_wna16._get_priority_backends(),
+            [moe_wna16.WNA16MoEBackend.XPU],
+        )
+        self.assertEqual(
             moe_mxfp4._get_priority_backends(),
             [moe_mxfp4.Mxfp4MoeBackend.XPU],
+        )
+        self.assertEqual(
+            moe_mxfp4._get_priority_backends_for_gpt_oss(),
+            [moe_mxfp4.Mxfp4MoeBackend.XPU],
+        )
+        self.assertEqual(
+            moe_mxfp4.select_mxfp4_moe_backend(None)[0],
+            moe_mxfp4.Mxfp4MoeBackend.XPU,
         )
 
 

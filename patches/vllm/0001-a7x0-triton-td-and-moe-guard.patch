@@ -11,6 +11,16 @@
          else:
              self.use_td = td_override
          self._set_kv_ptr_range = current_platform.is_rocm()
+--- a/vllm/triton_utils/tensor_descriptor.py
++++ b/vllm/triton_utils/tensor_descriptor.py
+@@ -11,4 +11,6 @@
+         override = envs.VLLM_TRITON_USE_TD
+     if override is not None:
+         return override
+-    return current_platform.is_xpu()
++    return current_platform.is_xpu() and getattr(
++        current_platform, "supports_triton_2d_block_io", lambda: True
++    )()
 --- a/vllm/model_executor/layers/fused_moe/utils.py
 +++ b/vllm/model_executor/layers/fused_moe/utils.py
 @@ -859,7 +859,7 @@
@@ -75,7 +85,7 @@
 -        return [WNA16MoEBackend.XPU]
 +        if getattr(current_platform, "supports_sycl_tla", lambda: True)():
 +            return [WNA16MoEBackend.XPU]
-+        return [WNA16MoEBackend.TRITON, WNA16MoEBackend.EMULATION]
++        return [WNA16MoEBackend.TRITON]
  
      backends = [
          # Native HIP kernel, gated on gfx1100 by _supports_current_device().

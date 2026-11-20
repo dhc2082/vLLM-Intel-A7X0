@@ -12,6 +12,7 @@ def a7x0_platform_plugin() -> str | None:
 
     Can also be forced in heterogeneous environments via VLLM_A7X0_FORCE_ENABLE=1.
     """
+    os.environ.setdefault("ZE_ENABLE_PCI_ID_ORDERING", "1")
     force = os.environ.get("VLLM_A7X0_FORCE_ENABLE", "0").strip().lower() in (
         "1",
         "true",
@@ -25,6 +26,7 @@ def a7x0_platform_plugin() -> str | None:
 
 def register_a7x0_ops() -> None:
     """General vLLM plugin entry point for Arc A7X0 custom op/layer overrides."""
+    os.environ.setdefault("ZE_ENABLE_PCI_ID_ORDERING", "1")
     force = os.environ.get("VLLM_A7X0_FORCE_ENABLE", "0").strip().lower() in (
         "1",
         "true",
