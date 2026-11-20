@@ -61,6 +61,6 @@ RUN bash -lc 'source /opt/intel/oneapi/setvars.sh --force && \
     uv pip install --no-build-isolation --no-deps --force-reinstall ./third_party/vllm-xpu-kernels && \
     uv pip install --no-build-isolation --no-deps ./third_party/vllm && \
     CC=icx CXX=icpx uv pip install --no-build-isolation --no-deps . && \
-    python -c "import torch, vllm_xpu_kernels, vllm_intel_a7x0._a7x0_C; assert hasattr(torch.ops._xpu_C, '\''is_dg2'\'')"'
+    python -c "import torch, vllm_xpu_kernels, vllm_xpu_kernels._xpu_C, vllm_intel_a7x0._a7x0_C; assert hasattr(torch.ops._xpu_C, '\''is_dg2'\'')"'
 
 ENTRYPOINT ["vllm", "serve"]

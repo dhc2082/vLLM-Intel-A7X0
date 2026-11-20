@@ -50,7 +50,7 @@ flowchart TD
   2. 将 `bfloat16` 自动收敛到硬件友好的 `float16`（受 `VLLM_A7X0_AUTO_FP16` 控制，并对 `gemma2`/`gemma3`/`glm4` 通过 `verify_model_arch` 输出告警），禁用 `use_fp64_gumbel`。
   3. **量化与 KV Cache Fail-Fast 校验**：保留 `FP16`、`W4A16`（`awq`/`gptq`/`moe_wna16`/`compressed-tensors` WNA16/`inc` INT4）与静态 per-tensor/channel `FP8 W8A16`；直接以 `ValueError` 拒绝 `mxfp4`/`mxfp8`/W8A8 FP8/Block-FP8/FP8 MoE/INC W4A8 与 `fp8*`/`bfloat16` KV Cache。
   4. 强制 `gdn_prefill_backend="triton"` 并注册 `QwenGatedDeltaNetAttentionA7X0`（OOT 键 `"QwenGatedDeltaNetAttention"`）。
-  5. 校准 Level Zero + PyTorch `torch.accelerator.get_memory_info` / `torch.xpu.mem_get_info` 可用显存统计，消除 8GB Arc A750 误报 OOM。
+  5. 校准 Level Zero + PyTorch `torch.accelerator.get_memory_info` / `torch.xpu.mem_get_info` 可用显存统计，并在 `i915` 驱动上报虚高空闲显存时按 `memory_reserved`/`memory_allocated` 钳位真实剩余显存，消除 8GB Arc A750 误报 OOM 与 KV Cache 过量预估（Issue #10）。
   6. 默认维持 Inductor 上游编译配置（可选 `VLLM_A7X0_ESIMD_CUSTOM_OPS=1` 追加 `+rms_norm` / `+silu_and_mul`），默认关闭静态 XPU Graph（`cudagraph_mode=NONE` / `support_static_graph_mode() -> False`，设 `VLLM_A7X0_ENABLE_XPU_GRAPH=1` 可实验开启）。
 
 ### 3.2 自研 DG2 SYCL / ESIMD 原生内核（`csrc/a7x0/`）

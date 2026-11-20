@@ -377,6 +377,26 @@ class TestRepoIntegrityAndPatches(unittest.TestCase):
             root_setup.index("from torch.utils.cpp_extension import"),
         )
 
+        # Issue #9: build verification must import vllm_xpu_kernels._xpu_C before checking is_dg2
+        self.assertIn("vllm_xpu_kernels._xpu_C", dockerfile)
+        self.assertLess(
+            dockerfile.index("vllm_xpu_kernels._xpu_C"),
+            dockerfile.index("hasattr(torch.ops._xpu_C"),
+        )
+        self.assertIn("vllm_xpu_kernels._xpu_C", build_sh)
+        self.assertLess(
+            build_sh.index("vllm_xpu_kernels._xpu_C"),
+            build_sh.index("hasattr(torch.ops._xpu_C"),
+        )
+
+        # Issue #10: vllm/platforms/xpu.py patch also clamps free VRAM using memory_reserved/allocated
+        vllm_patch_0002 = (
+            ROOT_DIR / "patches" / "vllm" / "0002-a7x0-memory-allreduce-and-linear.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("memory_reserved", vllm_patch_0002)
+        self.assertIn("memory_allocated", vllm_patch_0002)
+        self.assertIn("native_total - torch_used", vllm_patch_0002)
+
         # Issue #3: FindoneDNN.cmake + setup.py honor vendored third_party/oneDNN offline
         xk_patch_0003 = (
             ROOT_DIR

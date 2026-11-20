@@ -138,12 +138,43 @@ def _is_valid_mem_pair(pair: Any) -> bool:
     )
 
 
+def _query_xpu_torch_used_bytes(dev_idx: int) -> int:
+    """Return PyTorch XPU allocator footprint (reserved >= allocated) on dev_idx."""
+    torch_used = 0
+    if hasattr(torch, "xpu"):
+        for fn_name in ("memory_reserved", "memory_allocated"):
+            fn = getattr(torch.xpu, fn_name, None)
+            if callable(fn):
+                try:
+                    val = int(fn(dev_idx))
+                    if val > torch_used:
+                        torch_used = val
+                except Exception:
+                    pass
+    return torch_used
+
+
+def _clamp_free_with_torch_used(
+    free: int, total: int, torch_used: int
+) -> tuple[int, int]:
+    """Ensure driver free telemetry never exceeds (total - PyTorch reserved/allocated).
+
+    On Linux i915, Level Zero and torch.xpu.mem_get_info can continue reporting
+    free == total even after multi-GiB weight loads; clamping per backend pair
+    preserves relative headroom without double-counting when KMD tracks VRAM.
+    """
+    if total > 0 and torch_used > 0:
+        free = min(free, max(0, total - torch_used))
+    return free, total
+
+
 def install_a7x0_memory_accounting() -> None:
     """Ensure torch.accelerator.get_memory_info returns conservative free & native total VRAM.
 
     On Arc A750 (8 GiB) and A770 (8/16 GiB), Level Zero getMemoryInfo totalSize
-    excludes UMD headroom relative to torch.xpu.get_device_properties(dev).total_memory.
-    Taking min(l0_free, native_free) and native_total aligns memory profiling.
+    excludes UMD headroom relative to torch.xpu.get_device_properties(dev).total_memory,
+    and i915 can report free == total after PyTorch allocations. Clamping each source
+    against (total - torch_used) and taking min(l0_free, native_free) aligns profiling.
     """
     orig_get_mem = getattr(torch.accelerator, "get_memory_info", None)
     if getattr(orig_get_mem, "_is_a7x0_wrapped", False):
@@ -153,6 +184,7 @@ def install_a7x0_memory_accounting() -> None:
         device: int | str | torch.device | None = None,
     ) -> tuple[int, int]:
         dev_idx = _parse_xpu_device_index(device)
+        torch_used = _query_xpu_torch_used_bytes(dev_idx)
 
         orig_pair: tuple[int, int] | None = None
         orig_exc: Exception | None = None
@@ -160,13 +192,17 @@ def install_a7x0_memory_accounting() -> None:
             try:
                 candidate = orig_get_mem(device)
                 if _is_valid_mem_pair(candidate):
-                    orig_pair = (int(candidate[0]), int(candidate[1]))
+                    orig_pair = _clamp_free_with_torch_used(
+                        int(candidate[0]), int(candidate[1]), torch_used
+                    )
             except Exception as exc:
                 orig_exc = exc
 
         if hasattr(torch, "xpu") and hasattr(torch.xpu, "mem_get_info"):
             native_free_raw, native_total_raw = torch.xpu.mem_get_info(dev_idx)
-            native_free, native_total = int(native_free_raw), int(native_total_raw)
+            native_free, native_total = _clamp_free_with_torch_used(
+                int(native_free_raw), int(native_total_raw), torch_used
+            )
             if orig_pair is not None and orig_pair[1] > 0:
                 free, total = orig_pair
                 if native_total > 0:

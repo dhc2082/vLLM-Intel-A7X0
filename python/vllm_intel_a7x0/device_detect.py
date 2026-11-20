@@ -78,7 +78,13 @@ def is_arc_a7x0_device(device_id: int = 0) -> bool:
     if not (0 <= device_id < count):
         return False
     try:
-        return is_arc_a7x0_name(torch.xpu.get_device_name(device_id))
+        if is_arc_a7x0_name(torch.xpu.get_device_name(device_id)):
+            return True
+        props = torch.xpu.get_device_properties(device_id)
+        pci_dev_id = getattr(props, "device_id", None)
+        if isinstance(pci_dev_id, int) and not isinstance(pci_dev_id, bool):
+            return pci_dev_id in (0x56A0, 0x56A1)
+        return False
     except Exception:
         return False
 

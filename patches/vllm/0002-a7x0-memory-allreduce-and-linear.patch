@@ -1,15 +1,30 @@
 --- a/vllm/platforms/xpu.py
 +++ b/vllm/platforms/xpu.py
-@@ -91,8 +91,13 @@
+@@ -91,8 +91,28 @@
              f"device must be int, str, torch.device, or None, got {type(device)}"
          )
  
 -    # Call the underlying C++ implementation
-+    # Align Level Zero capacity with PyTorch UMD headroom (matches llm-scaler).
++    # Align Level Zero capacity with PyTorch UMD headroom and i915 allocation tracking.
++    torch_used = 0
++    for _fn_name in ("memory_reserved", "memory_allocated"):
++        _fn = getattr(torch.xpu, _fn_name, None)
++        if callable(_fn):
++            try:
++                _val = int(_fn(device))
++                if _val > torch_used:
++                    torch_used = _val
++            except Exception:
++                pass
++
      free, total = torch.ops._C_cache_ops.getMemoryInfo(device)
++    if total > 0 and torch_used > 0:
++        free = min(free, max(0, total - torch_used))
 +    if hasattr(torch.xpu, "mem_get_info"):
 +        native_free, native_total = torch.xpu.mem_get_info(device)
 +        if native_total > 0:
++            if torch_used > 0:
++                native_free = min(native_free, max(0, native_total - torch_used))
 +            free = min(free, native_free) if total > 0 else native_free
 +            total = native_total
  

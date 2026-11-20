@@ -399,6 +399,60 @@ class TestStageCReviewFixes(unittest.TestCase):
         with self.assertRaises(TypeError):
             torch.accelerator.get_memory_info(True)
 
+        # Issue #10: Linux i915 reports free == total (7.94 GiB) even after 4.49 GiB weights load
+        a750_total = int(7.94 * 1024**3)
+        weights_used = int(4.49 * 1024**3)
+        torch.accelerator.get_memory_info = None
+        torch.xpu.mem_get_info = lambda idx=0: (a750_total, a750_total)
+        torch.xpu.memory_reserved = lambda idx=0: weights_used
+        torch.xpu.memory_allocated = lambda idx=0: weights_used
+        try:
+            install_a7x0_memory_accounting()
+            # Before clamping regression existed, this returned 7.94 GiB free -> 6.64 GiB OOM
+            free_after, total_after = torch.accelerator.get_memory_info(0)
+            self.assertEqual(total_after, a750_total)
+            self.assertEqual(free_after, a750_total - weights_used)
+
+            # L0 reports smaller headroom total than native, both free == total on i915
+            torch.accelerator.get_memory_info = None
+            l0_total = int(7.54 * 1024**3)
+            l0_calls: list[int] = []
+            torch.accelerator.get_memory_info = lambda dev=None: (
+                l0_calls.append(1) or (l0_total, l0_total)
+            )
+            install_a7x0_memory_accounting()
+            free_l0, total_l0 = torch.accelerator.get_memory_info(0)
+            self.assertEqual(total_l0, a750_total)
+            # Clamping L0 pair against its own total prevents undercounting consumption
+            self.assertEqual(free_l0, l0_total - weights_used)
+
+            # Under xe KMD where driver already reports smaller free, do not double-count
+            xe_free = int(3.00 * 1024**3)
+            torch.accelerator.get_memory_info = None
+            torch.xpu.mem_get_info = lambda idx=0: (xe_free, a750_total)
+            install_a7x0_memory_accounting()
+            free_xe, total_xe = torch.accelerator.get_memory_info(0)
+            self.assertEqual((free_xe, total_xe), (xe_free, a750_total))
+
+            # PCI device_id fallback (0x56A1) when driver omits marketing string
+            from vllm_intel_a7x0.device_detect import is_arc_a7x0_device
+
+            install_mock_torch_and_vllm(
+                [
+                    FakeXPUProps(
+                        name="Intel(R) Graphics",
+                        total_memory=a750_total,
+                        max_compute_units=448,
+                    )
+                ]
+            )
+            torch.xpu.get_device_properties(0).device_id = 0x56A1
+            self.assertTrue(is_arc_a7x0_device(0))
+        finally:
+            for attr in ("memory_reserved", "memory_allocated"):
+                if hasattr(torch.xpu, attr):
+                    delattr(torch.xpu, attr)
+
     def test_a7x0_attention_backend_and_head_size_v_guard(self) -> None:
         install_mock_torch_and_vllm()
         with isolated_os_environ({"VLLM_A7X0_USE_CUSTOM_ATTN": "1"}):
