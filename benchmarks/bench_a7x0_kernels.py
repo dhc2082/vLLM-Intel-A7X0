@@ -4,22 +4,31 @@
 
 Supports two execution modes:
 - `--simulate`: Runs without physical Arc GPUs or PyTorch/XPU installed; computes
-  exact bytes-moved, theoretical bandwidth utilization targets against Arc A770
+  logical tensor bytes and bandwidth lower bounds for execution time on Arc A770
   (560 GB/s) and Arc A750 (512 GB/s), and emits structured JSON/text summaries.
 - Live XPU mode (on an A770/A750 host with PyTorch XPU + `vllm_intel_a7x0._a7x0_C`):
   verifies numerical parity against PyTorch reference implementations and measures
   effective GB/s and microseconds per invocation for:
     1. FP16 GEMV (`_a7x0_C.esimd_gemv_fp16`)
     2. W4A16 Group-128 GEMV (`_a7x0_C.esimd_gemv_w4a16`)
-    3. ESIMD Fused Add-RMSNorm (`_a7x0_C.esimd_fused_add_rmsnorm`)
+    3. ESIMD RMSNorm and Fused Add-RMSNorm (`_a7x0_C.esimd_fused_add_rmsnorm`)
     4. SYCL SIMD16 Split-K Decode PagedAttention (`_a7x0_C.paged_attn_decode`)
+
+Compare two fresh processes using the same seed and --rmsnorm-shape options.
+Use --serial-rmsnorm for the baseline and --parallel-rmsnorm for the candidate.
+To override the device defaults with measured shapes, set
+VLLM_A7X0_PARALLEL_RMSNORM_SHAPES before starting the worker, e.g.
+rms:1x2560,fused:4x3584. Only opt in shapes that win with and without weight.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 import json
+import os
+from statistics import median
 import sys
 import time
 from typing import Any
@@ -41,29 +50,45 @@ class KernelWorkloadResult:
     peak_bw_pct: float | None
     max_abs_err: float | None
     mode: str
+    host_call_us: float | None = None
+    device_elapsed_us: float | None = None
 
 
 def _theoretical_us(bytes_transferred: int, peak_gbps: float) -> float:
     return (bytes_transferred / (peak_gbps * 1e9)) * 1e6
 
 
-def build_standard_workloads(sku: str = "A770") -> list[KernelWorkloadResult]:
+DEFAULT_RMS_SHAPES = ((1, 2560), (4, 3584), (8, 1032))
+DEFAULT_FP16_SHAPES = ((1, 4096, 4096), (1, 4096, 12288))
+
+
+def _rms_workloads(shapes: Sequence[tuple[int, int]]) -> Iterator[tuple]:
+    for rows, width in shapes:
+        for fused in (False, True):
+            for weighted in (False, True):
+                kernel = "esimd_fused_add_rmsnorm" if fused else "esimd_rmsnorm"
+                desc = f"M={rows},K={width},weight={int(weighted)},fp16"
+                logical_bytes = ((4 if fused else 2) * rows + int(weighted)) * width * 2
+                yield rows, width, fused, weighted, kernel, desc, logical_bytes
+
+
+def build_standard_workloads(
+    sku: str = "A770", rms_shapes: Sequence[tuple[int, int]] = DEFAULT_RMS_SHAPES,
+    fp16_shapes: Sequence[tuple[int, int, int]] = DEFAULT_FP16_SHAPES,
+) -> list[KernelWorkloadResult]:
     """Build analytical workload specs representative of 7B-14B LLM decode."""
     peak = SKU_PEAK_BANDWIDTH_GBPS.get(sku.upper(), 512.0)
 
     specs: list[tuple[str, str, int]] = [
-        # M=1, K=4096, N=4096 FP16 decode GEMV: read weight (N*K*2) + x (K*2) + write y (N*2)
-        ("esimd_gemv_fp16", "M=1,K=4096,N=4096", 4096 * 4096 * 2 + 4096 * 2 + 4096 * 2),
-        # M=1, K=4096, N=12288 QKV/gate-up FP16 decode GEMV
-        ("esimd_gemv_fp16", "M=1,K=4096,N=12288", 12288 * 4096 * 2 + 4096 * 2 + 12288 * 2),
+        *(("esimd_gemv_fp16", f"M={m},K={k},N={n}", 2 * (n * k + m * k + m * n))
+          for m, k, n in fp16_shapes),
         # M=1, K=4096, N=4096 W4A16 (packed INT4 weights + fp16 scales + fp16 x/y)
         (
             "esimd_gemv_w4a16",
             "M=1,K=4096,N=4096,g=128",
             4096 * (4096 // 2) + 4096 * (4096 // 128) * 2 + 4096 * 2 + 4096 * 2,
         ),
-        # M=4, K=3584 ESIMD Fused Add-RMSNorm: read h,r,w write r,h -> ~4*M*K*2 + K*2
-        ("esimd_fused_add_rmsnorm", "M=4,K=3584,fp16", 4 * 4 * 3584 * 2 + 3584 * 2),
+        *((kernel, desc, size) for *_, kernel, desc, size in _rms_workloads(rms_shapes)),
         # M=4, 2*D=22016 (D=11008) ESIMD SwiGLU decode: read 2*D, write D
         ("esimd_silu_and_mul", "M=4,D=11008,fp16", 4 * 3 * 11008 * 2),
         # M=4, QH=32, KVH=8, D=128 RoPE in-place: read/write Q,K + cos_sin
@@ -98,25 +123,87 @@ def build_standard_workloads(sku: str = "A770") -> list[KernelWorkloadResult]:
     return results
 
 
-def _measure_xpu_kernel(fn: Any, warmup: int, iters: int, torch_mod: Any) -> float:
+def _measure_xpu_kernel(
+    fn: Callable[[], Any], warmup: int, iters: int, torch_mod: Any,
+    prepare: Callable[[], None] | None = None,
+) -> tuple[float, float, float]:
+    """Median synchronized latency, host call, and XPU event interval (microseconds)."""
+    stream = torch_mod.xpu.current_stream()
     for _ in range(warmup):
+        if prepare is not None:
+            prepare()
         fn()
-    torch_mod.xpu.synchronize()
-    times_ms: list[float] = []
+    stream.synchronize()
+
+    wall_us, host_us, device_us = [], [], []
     for _ in range(iters):
-        t0 = time.perf_counter()
+        if prepare is not None:
+            prepare()
+            stream.synchronize()
+        start = time.perf_counter_ns()
         fn()
-        torch_mod.xpu.synchronize()
-        times_ms.append((time.perf_counter() - t0) * 1e3)
-    times_ms.sort()
-    median_ms = times_ms[len(times_ms) // 2]
-    return median_ms * 1e3
+        submitted = time.perf_counter_ns()
+        stream.synchronize()
+        wall_us.append((time.perf_counter_ns() - start) / 1000)
+        host_us.append((submitted - start) / 1000)
+
+    # Collect stream timestamps separately to keep event overhead out of host timings.
+    begin = torch_mod.xpu.Event(enable_timing=True)
+    end = torch_mod.xpu.Event(enable_timing=True)
+    for _ in range(iters):
+        if prepare is not None:
+            prepare()
+        begin.record(stream)
+        fn()
+        end.record(stream)
+        end.synchronize()
+        device_us.append(begin.elapsed_time(end) * 1000)
+    return median(wall_us), median(host_us), median(device_us)
+
+
+def _bench_rmsnorm(torch, dev, rows, width, fused, weighted, warmup, iters):
+    source = torch.randn((rows, width), dtype=torch.float16, device=dev) * 0.2
+    weight = torch.randn_like(source[0]) if weighted else None
+    output = torch.empty_like(source)
+    eps = 1e-6
+    squares_input = source.float()
+    prepare = None
+    if fused:
+        initial_residual = torch.randn_like(source) * 0.2
+        residual = torch.empty_like(source)
+        squares_input = squares_input + initial_residual.float()
+
+        def prepare():
+            output.copy_(source)
+            residual.copy_(initial_residual)
+
+        def run():
+            torch.ops._a7x0_C.esimd_fused_add_rmsnorm(output, residual, weight, eps)
+
+        prepare()
+    else:
+        def run():
+            torch.ops._a7x0_C.esimd_rmsnorm(source, weight, output, eps)
+
+    run()
+    rounded = squares_input.half()
+    if fused:
+        torch.testing.assert_close(residual, rounded, rtol=0, atol=0)
+    ref = rounded.float() * torch.rsqrt(squares_input.square().mean(-1, keepdim=True) + eps)
+    if weighted:
+        ref *= weight.float()
+    ref = ref.half()
+    torch.testing.assert_close(output, ref, rtol=1e-3, atol=1e-4)
+    error = (output - ref).abs().max().item()
+    return error, _measure_xpu_kernel(run, warmup, iters, torch, prepare)
 
 
 def run_live_xpu_benchmarks(
     device_id: int = 0,
     warmup: int = 10,
     iters: int = 50,
+    rms_shapes: Sequence[tuple[int, int]] = DEFAULT_RMS_SHAPES,
+    fp16_shapes: Sequence[tuple[int, int, int]] = DEFAULT_FP16_SHAPES,
 ) -> tuple[str, list[KernelWorkloadResult]]:
     """Run live XPU numerical parity and timing benchmarks."""
     if iters < 1:
@@ -131,9 +218,17 @@ def run_live_xpu_benchmarks(
         raise RuntimeError("PyTorch XPU device is not available.")
 
     torch.xpu.set_device(device_id)
+    torch.xpu.manual_seed(42)
     dev = torch.device(f"xpu:{device_id}")
-    props = torch.xpu.get_device_properties(device_id)
-    sku = "A750" if "a750" in props.name.lower() or props.max_compute_units <= 448 else "A770"
+    from vllm_intel_a7x0.device_detect import classify_a7x0_device
+
+    info = classify_a7x0_device(device_id)
+    sku = info.sku.split("-")[0]
+    if sku not in SKU_PEAK_BANDWIDTH_GBPS:
+        pci_id = getattr(torch.xpu.get_device_properties(device_id), "device_id", None)
+        sku = {0x56A0: "A770", 0x56A1: "A750"}.get(pci_id)
+        if sku is None:
+            raise RuntimeError(f"Expected an Arc A750 or A770, got {info.name}")
     peak = SKU_PEAK_BANDWIDTH_GBPS[sku]
 
     try:
@@ -145,22 +240,23 @@ def run_live_xpu_benchmarks(
 
     results: list[KernelWorkloadResult] = []
 
-    # 1a. FP16 GEMV parity & bandwidth (4096x4096 and 4096x12288)
-    for m, k, n in ((1, 4096, 4096), (1, 4096, 12288)):
+    # 1a. FP16 GEMV parity & bandwidth
+    for m, k, n in fp16_shapes:
         x = torch.randn((m, k), dtype=torch.float16, device=dev) * 0.1
-        w = torch.randn((n, k), dtype=torch.float16, device=dev) * 0.1
+        w = torch.randn((n, k), dtype=torch.float16, device=dev).mul_(0.1)
         out = torch.empty((m, n), dtype=torch.float16, device=dev)
         ref = F.linear(x, w)
         torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out)
         torch.xpu.synchronize()
+        torch.testing.assert_close(out, ref, rtol=2e-3, atol=1e-3)
         err_fp16 = float((out - ref).abs().max().item())
-        us_fp16 = _measure_xpu_kernel(
+        us_fp16, host_us, device_us = _measure_xpu_kernel(
             lambda x=x, w=w, out=out: torch.ops._a7x0_C.esimd_gemv_fp16(x, w, None, out),
             warmup,
             iters,
             torch,
         )
-        bytes_fp16 = n * k * 2 + k * 2 + n * 2
+        bytes_fp16 = 2 * (n * k + m * k + m * n)
         gbps_fp16 = bytes_fp16 / (us_fp16 * 1e3)
         results.append(
             KernelWorkloadResult(
@@ -169,6 +265,8 @@ def run_live_xpu_benchmarks(
                 bytes_transferred=bytes_fp16,
                 theoretical_min_us=round(_theoretical_us(bytes_fp16, peak), 3),
                 measured_us=round(us_fp16, 2),
+                host_call_us=round(host_us, 2),
+                device_elapsed_us=round(device_us, 2),
                 effective_gbps=round(gbps_fp16, 2),
                 peak_bw_pct=round(100.0 * gbps_fp16 / peak, 1),
                 max_abs_err=round(err_fp16, 6),
@@ -192,8 +290,9 @@ def run_live_xpu_benchmarks(
     w_out = torch.empty((wm, wn), dtype=torch.float16, device=dev)
     torch.ops._a7x0_C.esimd_gemv_w4a16(wx, w_q_u8, w_scales, None, w_out, wg)
     torch.xpu.synchronize()
+    torch.testing.assert_close(w_out, w_ref, rtol=2e-3, atol=1e-3)
     err_w4 = float((w_out - w_ref).abs().max().item())
-    us_w4 = _measure_xpu_kernel(
+    us_w4, host_us, device_us = _measure_xpu_kernel(
         lambda: torch.ops._a7x0_C.esimd_gemv_w4a16(wx, w_q_u8, w_scales, None, w_out, wg),
         warmup,
         iters,
@@ -208,6 +307,8 @@ def run_live_xpu_benchmarks(
             bytes_transferred=bytes_w4,
             theoretical_min_us=round(_theoretical_us(bytes_w4, peak), 3),
             measured_us=round(us_w4, 2),
+            host_call_us=round(host_us, 2),
+            device_elapsed_us=round(device_us, 2),
             effective_gbps=round(gbps_w4, 2),
             peak_bw_pct=round(100.0 * gbps_w4 / peak, 1),
             max_abs_err=round(err_w4, 6),
@@ -215,52 +316,18 @@ def run_live_xpu_benchmarks(
         )
     )
 
-    # 2. ESIMD Fused Add-RMSNorm parity (hs + res) & bandwidth
-    rm, rk = 4, 3584
-    hs = torch.randn((rm, rk), dtype=torch.float16, device=dev) * 0.2
-    res = torch.randn((rm, rk), dtype=torch.float16, device=dev) * 0.2
-    rw = torch.ones((rk,), dtype=torch.float16, device=dev)
-    res_added_fp32 = res.float() + hs.float()
-    res_expected = res_added_fp32.to(torch.float16)
-    inv_rms = torch.rsqrt(res_added_fp32.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-    norm_ref = (res_added_fp32 * inv_rms).to(torch.float16) * rw
-
-    hs_run = hs.clone()
-    res_run = res.clone()
-    torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_run, res_run, rw, 1e-6)
-    torch.xpu.synchronize()
-    err_rms = max(
-        float((hs_run - norm_ref).abs().max().item()),
-        float((res_run - res_expected).abs().max().item()),
-    )
-    # Use cloned buffers with zero-residual timed harness so repeated iterations stay in FP16 range
-    hs_bench = hs.clone()
-    res_bench = res.clone() * 0.01
-    us_rms = _measure_xpu_kernel(
-        lambda: (
-            hs_bench.copy_(hs),
-            res_bench.copy_(res),
-            torch.ops._a7x0_C.esimd_fused_add_rmsnorm(hs_bench, res_bench, rw, 1e-6),
-        ),
-        warmup,
-        iters,
-        torch,
-    )
-    bytes_rms = 4 * rm * rk * 2 + rk * 2
-    gbps_rms = bytes_rms / (us_rms * 1e3)
-    results.append(
-        KernelWorkloadResult(
-            kernel="esimd_fused_add_rmsnorm",
-            shape_desc=f"M={rm},K={rk},fp16",
-            bytes_transferred=bytes_rms,
-            theoretical_min_us=round(_theoretical_us(bytes_rms, peak), 3),
-            measured_us=round(us_rms, 2),
-            effective_gbps=round(gbps_rms, 2),
-            peak_bw_pct=round(100.0 * gbps_rms / peak, 1),
-            max_abs_err=round(err_rms, 6),
-            mode="live_xpu",
+    for rows, width, fused, weighted, kernel, desc, size in _rms_workloads(rms_shapes):
+        err, (wall, host, device) = _bench_rmsnorm(
+            torch, dev, rows, width, fused, weighted, warmup, iters
         )
-    )
+        gbps = size / (wall * 1e3)
+        results.append(KernelWorkloadResult(
+            kernel=kernel, shape_desc=desc, bytes_transferred=size,
+            theoretical_min_us=round(_theoretical_us(size, peak), 3),
+            measured_us=round(wall, 2), effective_gbps=round(gbps, 2),
+            peak_bw_pct=round(100.0 * gbps / peak, 1), max_abs_err=round(err, 6),
+            mode="live_xpu", host_call_us=round(host, 2), device_elapsed_us=round(device, 2),
+        ))
 
     # 3. SYCL SIMD16 Decode PagedAttention parity & bandwidth
     b, qh, kvh, hs_dim, blk_sz, ctx_len = 1, 32, 8, 128, 16, 2048
@@ -284,7 +351,7 @@ def run_live_xpu_benchmarks(
     torch.ops._a7x0_C.paged_attn_decode(q_t, k_c, v_c, bt, sl, attn_out, scale, 0.0, -1)
     torch.xpu.synchronize()
     err_attn = float((attn_out - attn_ref).abs().max().item())
-    us_attn = _measure_xpu_kernel(
+    us_attn, host_us, device_us = _measure_xpu_kernel(
         lambda: torch.ops._a7x0_C.paged_attn_decode(
             q_t, k_c, v_c, bt, sl, attn_out, scale, 0.0, -1
         ),
@@ -301,6 +368,8 @@ def run_live_xpu_benchmarks(
             bytes_transferred=bytes_attn,
             theoretical_min_us=round(_theoretical_us(bytes_attn, peak), 3),
             measured_us=round(us_attn, 2),
+            host_call_us=round(host_us, 2),
+            device_elapsed_us=round(device_us, 2),
             effective_gbps=round(gbps_attn, 2),
             peak_bw_pct=round(100.0 * gbps_attn / peak, 1),
             max_abs_err=round(err_attn, 6),
@@ -316,7 +385,7 @@ def run_live_xpu_benchmarks(
     torch.ops._a7x0_C.esimd_silu_and_mul(sw_in, sw_out)
     torch.xpu.synchronize()
     err_sw = float((sw_out - sw_ref).abs().max().item())
-    us_sw = _measure_xpu_kernel(
+    us_sw, host_us, device_us = _measure_xpu_kernel(
         lambda: torch.ops._a7x0_C.esimd_silu_and_mul(sw_in, sw_out),
         warmup,
         iters,
@@ -331,6 +400,8 @@ def run_live_xpu_benchmarks(
             bytes_transferred=bytes_sw,
             theoretical_min_us=round(_theoretical_us(bytes_sw, peak), 3),
             measured_us=round(us_sw, 2),
+            host_call_us=round(host_us, 2),
+            device_elapsed_us=round(device_us, 2),
             effective_gbps=round(gbps_sw, 2),
             peak_bw_pct=round(100.0 * gbps_sw / peak, 1),
             max_abs_err=round(err_sw, 6),
@@ -364,7 +435,7 @@ def run_live_xpu_benchmarks(
     )
     q_bench = q_r.clone()
     k_bench = k_r.clone()
-    us_rope = _measure_xpu_kernel(
+    us_rope, host_us, device_us = _measure_xpu_kernel(
         lambda: torch.ops._a7x0_C.esimd_rotary_embedding(
             pos, q_bench, k_bench, r_d, cs, True
         ),
@@ -381,6 +452,8 @@ def run_live_xpu_benchmarks(
             bytes_transferred=bytes_rope,
             theoretical_min_us=round(_theoretical_us(bytes_rope, peak), 3),
             measured_us=round(us_rope, 2),
+            host_call_us=round(host_us, 2),
+            device_elapsed_us=round(device_us, 2),
             effective_gbps=round(gbps_rope, 2),
             peak_bw_pct=round(100.0 * gbps_rope / peak, 1),
             max_abs_err=round(err_rope, 6),
@@ -396,19 +469,31 @@ def format_markdown_report(sku: str, results: list[KernelWorkloadResult]) -> str
     lines = [
         f"### vLLM-Intel-A7X0 Kernel Benchmark Report ({sku}, peak={peak:.0f} GB/s)",
         "",
-        "| Kernel | Workload | Bytes | Roofline Min (us) | Measured (us) | BW (GB/s) | Peak % | Max Abs Err |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "| Kernel | Workload | Logical bytes | Roofline Min (us) | Sync (us) | Host call (us) | XPU interval (us) | BW (GB/s) | Peak % | Max Abs Err |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         meas = f"{r.measured_us:.2f}" if r.measured_us is not None else "n/a (sim)"
+        host = f"{r.host_call_us:.2f}" if r.host_call_us is not None else "n/a"
+        device = f"{r.device_elapsed_us:.2f}" if r.device_elapsed_us is not None else "n/a"
         gbps = f"{r.effective_gbps:.1f}" if r.effective_gbps is not None else "n/a"
         pct = f"{r.peak_bw_pct:.1f}%" if r.peak_bw_pct is not None else "n/a"
         err = f"{r.max_abs_err:.2e}" if r.max_abs_err is not None else "n/a"
         lines.append(
             f"| `{r.kernel}` | `{r.shape_desc}` | {r.bytes_transferred:,} | "
-            f"{r.theoretical_min_us:.3f} | {meas} | {gbps} | {pct} | {err} |"
+            f"{r.theoretical_min_us:.3f} | {meas} | {host} | {device} | {gbps} | {pct} | {err} |"
         )
     return "\n".join(lines)
+
+
+def _parse_rms_shape(value: str) -> tuple[int, int]:
+    try:
+        rows, width = map(int, value.split("x"))
+        if 1 <= rows <= 8 and width >= 16 and width % 8 == 0:
+            return rows, width
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected MxK with M=1..8 and K>=16 divisible by 8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -424,6 +509,15 @@ def main(argv: list[str] | None = None) -> int:
         default="A770",
         help="Target SKU peak bandwidth model when using --simulate (default: A770).",
     )
+    parser.add_argument("--rmsnorm-shape", action="append", type=_parse_rms_shape,
+                        help="Benchmark this MxK for both RMSNorm operators (repeatable).")
+    parser.add_argument("--fp16-shape", action="append", nargs=3, type=int, metavar=("M", "K", "N"),
+                        help="Benchmark an observed FP16 GEMV shape (repeatable).")
+    rms_mode = parser.add_mutually_exclusive_group()
+    rms_mode.add_argument("--serial-rmsnorm", action="store_true",
+                          help="Force serial RMSNorm for a live baseline.")
+    rms_mode.add_argument("--parallel-rmsnorm", action="store_true",
+                          help="Select the parallel kernel for the requested shapes with K>=1024.")
     parser.add_argument("--device-id", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=50)
@@ -435,17 +529,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.warmup < 0:
         parser.error("--warmup must be >= 0")
 
+    shapes = args.rmsnorm_shape or DEFAULT_RMS_SHAPES
+    fp16_shapes = args.fp16_shape or DEFAULT_FP16_SHAPES
+    if any(not (1 <= m <= 4 and k > 0 and k % 32 == 0 and n > 0) for m, k, n in fp16_shapes):
+        parser.error("FP16 GEMV requires M=1..4, K positive and divisible by 32, and N positive")
+    if args.simulate and (args.parallel_rmsnorm or args.serial_rmsnorm):
+        parser.error("RMSNorm dispatch overrides require a live XPU run")
+    if args.serial_rmsnorm:
+        os.environ["VLLM_A7X0_PARALLEL_RMSNORM_SHAPES"] = ""
+    elif args.parallel_rmsnorm:
+        os.environ["VLLM_A7X0_PARALLEL_RMSNORM_SHAPES"] = ",".join(
+            f"{kind}:{rows}x{width}" for rows, width in shapes if width >= 1024
+            for kind in ("rms", "fused")
+        )
     if args.simulate:
         sku = args.sku
-        results = build_standard_workloads(sku)
+        results = build_standard_workloads(sku, shapes, fp16_shapes)
     else:
         try:
             sku, results = run_live_xpu_benchmarks(
-                device_id=args.device_id, warmup=args.warmup, iters=args.iters
+                device_id=args.device_id, warmup=args.warmup, iters=args.iters,
+                rms_shapes=shapes, fp16_shapes=fp16_shapes,
             )
         except Exception as exc:
             print(
-                f"Live XPU benchmark unavailable ({exc}); use --simulate on non-GPU hosts.",
+                f"Live XPU benchmark failed: {exc}",
                 file=sys.stderr,
             )
             return 2
@@ -454,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         "sku": sku,
         "peak_bandwidth_gbps": SKU_PEAK_BANDWIDTH_GBPS.get(sku, 512.0),
         "results": [asdict(r) for r in results],
+        "requested_parallel_rmsnorm_shapes": os.getenv("VLLM_A7X0_PARALLEL_RMSNORM_SHAPES"),
     }
     if args.json:
         print(json.dumps(payload, indent=2))

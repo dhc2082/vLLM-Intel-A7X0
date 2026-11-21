@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "python"))
@@ -218,8 +219,17 @@ class TestStageCReviewFixes(unittest.TestCase):
 
                 norm = RMSNorm(16)
                 self.assertEqual(type(norm).__name__, "RMSNormA7X0")
-                norm.forward_xpu(_AlignedTensor((2, 16), torch.float16))
-                self.assertEqual(calls[-1], ("rmsnorm", (2, 16)))
+                x = _AlignedTensor((2, 16), torch.float16)
+                residual = _AlignedTensor((2, 16), torch.float16)
+                with patch.object(ops_routing, "select_rmsnorm_backend",
+                                  wraps=ops_routing.select_rmsnorm_backend) as select:
+                    norm.forward_xpu(x)
+                    self.assertEqual(calls[-1], ("rmsnorm", (2, 16)))
+                    self.assertEqual(norm.forward_xpu(x, residual), (x, residual))
+                    self.assertEqual(calls[-1], ("fused_rmsnorm", (2, 16)))
+                    self.assertEqual(norm.forward_xpu(_AlignedTensor((9, 16), torch.float16))[0],
+                                     "xpu_rms_norm")
+                    self.assertEqual(select.call_count, 2)
 
                 vllm_envs.VLLM_BATCH_INVARIANT = True
                 fb_norm = norm.forward_xpu(_AlignedTensor((2, 16), torch.float16))

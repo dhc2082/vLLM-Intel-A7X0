@@ -67,6 +67,7 @@ if _build_native_enabled():
                 "csrc/a7x0/arch_query.sycl",
                 "csrc/a7x0/esimd_gemv_w4a16.sycl",
                 "csrc/a7x0/esimd_gemv_fp16.sycl",
+                "csrc/a7x0/xmx_w8a8.sycl",
                 "csrc/a7x0/esimd_rmsnorm_a7x0.sycl",
                 "csrc/a7x0/sycl_paged_attn_a7x0.sycl",
                 "csrc/a7x0/esimd_act_rope_a7x0.sycl",

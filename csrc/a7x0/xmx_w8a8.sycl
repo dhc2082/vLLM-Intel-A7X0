@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Signed INT8 matrix multiplication on the eight-wide Xe-HPG systolic array.
+#include "arch_utils.h"
+#include <c10/core/DeviceGuard.h>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/math.hpp>
+
+namespace vllm_a7x0 {
+namespace {
+namespace esimd = sycl::ext::intel::esimd;
+
+template <int Rows, int Splits, typename Out>
+struct W8A8Kernel {
+  const int8_t *input, *weight;
+  const float *input_scale, *weight_scale;
+  const Out* bias;
+  Out* output;
+  int64_t m, n, k;
+
+  void operator()(sycl::nd_item<2> item) const SYCL_ESIMD_KERNEL {
+    if constexpr (Splits > 1) esimd::slm_init<Splits * Rows * 8 * sizeof(int)>();
+    const int64_t row = item.get_group(0) * Rows;
+    const int64_t col = item.get_group(1) * 8;
+    const int lane = item.get_local_id(1);
+    esimd::simd<int, Rows * 8> acc = 0;
+    for (int64_t offset = lane * 32; offset < k; offset += 32 * Splits) {
+      // B is packed [N/8, K/4, 8, 4], A is contiguous along K.
+      auto b = esimd::block_load<int8_t, 256>(weight + col * k + offset * 8);
+      esimd::simd<int8_t, Rows * 32> a = 0;
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        if (row + r < m)
+          a.template select<32, 1>(r * 32) =
+              esimd::block_load<int8_t, 32>(input + (row + r) * k + offset);
+      }
+      acc = esimd::xmx::dpas<8, Rows, int>(acc, b, a);
+    }
+    if constexpr (Splits > 1) {
+      esimd::slm_block_store<int, Rows * 8>(lane * Rows * 8 * sizeof(int), acc);
+      esimd::barrier();
+      if (lane != 0) return;
+      for (int part = 1; part < Splits; ++part)
+        acc += esimd::slm_block_load<int, Rows * 8>(part * Rows * 8 * sizeof(int));
+    }
+    auto scales = esimd::block_load<float, 8>(weight_scale + col);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      if (row + r < m) {
+        esimd::simd<int, 8> sums = acc.template select<8, 1>(r * 8);
+        esimd::simd<float, 8> values = esimd::simd<float, 8>(sums) * input_scale[row + r] * scales;
+        if (bias) values += esimd::simd<float, 8>(esimd::block_load<Out, 8>(bias + col));
+        esimd::block_store<Out, 8>(output + (row + r) * n + col, esimd::simd<Out, 8>(values));
+      }
+    }
+  }
+};
+
+template <int Rows, int Splits, typename Out>
+void submit(sycl::queue& q, W8A8Kernel<Rows, Splits, Out> kernel) {
+  const size_t groups_m = (kernel.m + Rows - 1) / Rows;
+  const size_t groups_n = kernel.n / 8;
+  q.parallel_for(sycl::nd_range<2>({groups_m, groups_n * Splits}, {1, Splits}), kernel);
+}
+
+// Each workgroup quantizes one token. The FP16 scale rounding matches vLLM.
+struct QuantizeHalfRows {
+  const sycl::half* input;
+  int8_t* quantized;
+  float* scales;
+  size_t k;
+  static constexpr int workers = 32, width = 32;
+
+  void operator()(sycl::nd_item<1> item) const SYCL_ESIMD_KERNEL {
+    esimd::slm_init<workers * sizeof(float)>();
+    const size_t lane = item.get_local_id(0), row = item.get_group(0);
+    const size_t start = row * k;
+    esimd::simd<float, width> maxima = 0.f;
+    for (size_t i = lane * width; i < k; i += workers * width) {
+      esimd::simd<float, width> x = esimd::block_load<sycl::half, width>(input + start + i);
+      maxima = esimd::max(maxima, esimd::abs(x));
+    }
+    esimd::slm_block_store<float, 1>(lane * sizeof(float), esimd::simd<float, 1>(esimd::hmax<float>(maxima)));
+    esimd::barrier();
+    const auto partial = esimd::slm_block_load<float, workers>(0);
+    const float raw = esimd::hmax<float>(partial) * (1.f / 127.f);
+    const float scale = static_cast<float>(static_cast<sycl::half>(raw > 1e-5f ? raw : 1e-5f));
+    if (lane == 0) scales[row] = scale;
+    const float reciprocal = 1.f / scale;
+    for (size_t i = lane * width; i < k; i += workers * width) {
+      esimd::simd<float, width> x = esimd::block_load<sycl::half, width>(input + start + i);
+      auto magnitude = esimd::abs(x);
+      auto nearest = esimd::rnde<float>(magnitude * reciprocal);
+      // FP16 scale * 9-bit integer is exactly representable in FP32. This
+      // corrects reciprocal rounding at half-integer boundaries, ties to even.
+      auto twice = magnitude * 2.f;
+      auto upper = (nearest * 2.f + 1.f) * scale;
+      auto lower = (nearest * 2.f - 1.f) * scale;
+      auto odd = (esimd::simd<int, width>(nearest) & 1) != 0;
+      auto up = (twice > upper) | (odd & (twice == upper));
+      auto down = (twice < lower) | (odd & (twice == lower));
+      auto rounded = nearest;
+      rounded.merge(nearest + 1.f, up);
+      rounded.merge(nearest - 1.f, down);
+      rounded.merge(-rounded, x < 0.f);
+      rounded = esimd::clamp(rounded, -128.f, 127.f);
+      esimd::block_store<int8_t, width>(quantized + start + i, esimd::simd<int8_t, width>(rounded));
+    }
+  }
+};
+
+class QuantizeFloatRows;
+void quantize_float_rows(sycl::queue& queue, const float* input, int8_t* quantized,
+                         float* scales, size_t rows, size_t k) {
+  constexpr size_t threads = 128;
+  queue.parallel_for<QuantizeFloatRows>(sycl::nd_range<1>(rows * threads, threads),
+                                       [=](sycl::nd_item<1> item) {
+    const size_t row = item.get_group(0);
+    const size_t lane = item.get_local_id(0);
+    const size_t offset = row * k;
+    float amax = 0;
+    for (size_t i = lane; i < k; i += threads)
+      amax = sycl::fmax(amax, sycl::fabs(static_cast<float>(input[offset + i])));
+    amax = sycl::reduce_over_group(item.get_group(), amax, sycl::maximum<float>{});
+    const float scale = sycl::fmax(sycl::ext::intel::math::fdiv_rn(amax, 127.f), 1e-5f);
+    if (lane == 0) scales[row] = scale;
+    for (size_t i = lane; i < k; i += threads) {
+      const float value = static_cast<float>(input[offset + i]);
+      const int q = static_cast<int>(sycl::rint(sycl::ext::intel::math::fdiv_rn(value, scale)));
+      quantized[offset + i] = static_cast<int8_t>(sycl::clamp(q, -128, 127));
+    }
+  });
+}
+}  // namespace
+
+at::Tensor op_xmx_w8a8(const at::Tensor& x, const at::Tensor& w,
+                       const at::Tensor& xs, const at::Tensor& ws,
+                       const std::optional<at::Tensor>& bias, at::ScalarType dtype) {
+  TORCH_CHECK(x.is_xpu() && x.dim() == 2 && x.scalar_type() == at::kChar &&
+              w.dim() == 4 && w.scalar_type() == at::kChar && w.size(2) == 8 && w.size(3) == 4,
+              "Expected INT8 X[M,K] and VNNI W[N/8,K/4,8,4]");
+  const int64_t m = x.size(0), k = x.size(1), n = w.size(0) * 8;
+  TORCH_CHECK(n > 0 && k > 0 && k % 32 == 0 && w.size(1) == k / 4 && k <= 131071,
+              "Invalid W8A8 reduction dimension or potential INT32 overflow");
+  TORCH_CHECK(xs.scalar_type() == at::kFloat && xs.numel() == m &&
+              ws.scalar_type() == at::kFloat && ws.numel() == n, "Invalid FP32 quantization scales");
+  for (const auto* t : {&x, &w, &xs, &ws})
+    TORCH_CHECK(t->device() == x.device() && t->is_contiguous(), "Expected contiguous tensors on one XPU");
+  TORCH_CHECK(dtype == at::kHalf || dtype == at::kFloat, "Expected FP16 or FP32 output");
+  if (bias) TORCH_CHECK(bias->device() == x.device() && bias->scalar_type() == dtype &&
+                        bias->dim() == 1 && bias->numel() == n && bias->is_contiguous(), "Invalid bias");
+  const at::DeviceGuard guard(x.device());
+  auto out = at::empty({m, n}, x.options().dtype(dtype));
+  if (m == 0) return out;
+  auto& q = get_xpu_queue(x.device().index());
+  auto launch = [&]<int R, int S, typename Out>() {
+    submit(q, W8A8Kernel<R, S, Out>{x.data_ptr<int8_t>(), w.data_ptr<int8_t>(),
+           xs.data_ptr<float>(), ws.data_ptr<float>(), bias ? static_cast<const Out*>(bias->data_ptr()) : nullptr,
+           static_cast<Out*>(out.data_ptr()), m, n, k});
+  };
+  auto dispatch = [&]<typename Out>() {
+    if (m == 1) {
+      if (k <= 512) launch.template operator()<1, 1, Out>();
+      else launch.template operator()<1, 8, Out>();
+    } else if (m <= 4) {
+      if (k <= 512) launch.template operator()<4, 1, Out>();
+      else launch.template operator()<4, 8, Out>();
+    } else {
+      launch.template operator()<8, 1, Out>();
+    }
+  };
+  if (dtype == at::kHalf) dispatch.template operator()<sycl::half>();
+  else dispatch.template operator()<float>();
+  return out;
+}
+
+at::Tensor op_xmx_w8a8_dynamic(const at::Tensor& x, const at::Tensor& w,
+                               const at::Tensor& ws, const std::optional<at::Tensor>& bias,
+                               at::ScalarType dtype) {
+  TORCH_CHECK(x.is_xpu() && x.dim() == 2 && x.is_contiguous() &&
+              (x.scalar_type() == at::kHalf || x.scalar_type() == at::kFloat),
+              "Expected contiguous FP16/FP32 X[M,K] on XPU");
+  const auto rows = x.size(0), k = x.size(1);
+  TORCH_CHECK(k > 0 && k <= 131071 && k % 32 == 0, "Invalid W8A8 reduction dimension");
+  const at::DeviceGuard guard(x.device());
+  auto qx = at::empty_like(x, x.options().dtype(at::kChar));
+  auto scales = at::empty({rows}, x.options().dtype(at::kFloat));
+  if (rows) {
+    auto& queue = get_xpu_queue(x.device().index());
+    if (x.scalar_type() == at::kHalf) {
+      constexpr size_t workers = QuantizeHalfRows::workers;
+      queue.parallel_for(sycl::nd_range<1>(rows * workers, workers), QuantizeHalfRows{
+          static_cast<const sycl::half*>(x.data_ptr()), qx.data_ptr<int8_t>(), scales.data_ptr<float>(),
+          static_cast<size_t>(k)});
+    } else {
+      quantize_float_rows(queue, x.data_ptr<float>(), qx.data_ptr<int8_t>(),
+                          scales.data_ptr<float>(), rows, k);
+    }
+  }
+  return op_xmx_w8a8(qx, w, scales, ws, bias, dtype);
+}
+}  // namespace vllm_a7x0

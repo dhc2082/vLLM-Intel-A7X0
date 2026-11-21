@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <ATen/xpu/XPUContext.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/sycl.hpp>
@@ -63,8 +64,7 @@ static inline std::string get_device_arch_name(at::DeviceIndex device_index = -1
 }
 
 static inline uint32_t get_max_compute_units(at::DeviceIndex device_index = -1) {
-  return get_xpu_raw_device(device_index)
-      .get_info<sycl::info::device::max_compute_units>();
+  return at::xpu::getDeviceProperties(device_index)->max_compute_units;
 }
 
 // Arc A770: 32 Xe-cores (512 XVEs); Arc A750: 28 Xe-cores (448 XVEs, 7/8 die)

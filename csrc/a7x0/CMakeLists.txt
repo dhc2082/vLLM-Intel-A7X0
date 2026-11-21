@@ -23,6 +23,7 @@ set(A7X0_SYCL_ONLY_SOURCES
     "arch_query.sycl"
     "esimd_gemv_w4a16.sycl"
     "esimd_gemv_fp16.sycl"
+    "xmx_w8a8.sycl"
     "esimd_rmsnorm_a7x0.sycl"
     "sycl_paged_attn_a7x0.sycl"
     "esimd_act_rope_a7x0.sycl")
