@@ -9,6 +9,11 @@
 
 namespace vllm_a7x0 {
 
+at::Tensor op_xmx_w8a8(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                       const at::Tensor&, const std::optional<at::Tensor>&, at::ScalarType);
+at::Tensor op_xmx_w8a8_dynamic(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                               const std::optional<at::Tensor>&, at::ScalarType);
+
 bool op_is_dg2_arch(int64_t device_index);
 std::string op_get_device_arch_name(int64_t device_index);
 std::vector<int64_t> op_get_xe_hpg_capabilities(int64_t device_index);
@@ -56,6 +61,16 @@ void op_esimd_rotary_embedding(
     bool is_neox_style);
 
 namespace {
+
+at::Tensor meta_xmx_w8a8(const at::Tensor& x, const at::Tensor& w, const at::Tensor&,
+                         const at::Tensor&, const std::optional<at::Tensor>&, at::ScalarType dtype) {
+  return x.new_empty_symint({x.sym_size(0), w.sym_size(0) * 8}, x.options().dtype(dtype));
+}
+
+at::Tensor meta_xmx_w8a8_dynamic(const at::Tensor& x, const at::Tensor& w, const at::Tensor&,
+                                 const std::optional<at::Tensor>&, at::ScalarType dtype) {
+  return x.new_empty_symint({x.sym_size(0), w.sym_size(0) * 8}, x.options().dtype(dtype));
+}
 
 at::Tensor op_meta_esimd_gemv_w4a16(
     const at::Tensor& input,
@@ -153,6 +168,10 @@ void op_meta_esimd_rotary_embedding(
 }  // namespace vllm_a7x0
 
 TORCH_LIBRARY(_a7x0_C, m) {
+  m.def("xmx_w8a8(Tensor x, Tensor packed_weight, Tensor x_scale, Tensor w_scale, Tensor? bias, ScalarType dtype) -> Tensor");
+  m.impl("xmx_w8a8", c10::DispatchKey::XPU, &vllm_a7x0::op_xmx_w8a8);
+  m.def("xmx_w8a8_dynamic(Tensor x, Tensor packed_weight, Tensor w_scale, Tensor? bias, ScalarType dtype) -> Tensor");
+  m.impl("xmx_w8a8_dynamic", c10::DispatchKey::XPU, &vllm_a7x0::op_xmx_w8a8_dynamic);
   m.def("is_dg2_arch(int device_index=-1) -> bool");
   m.impl("is_dg2_arch", &vllm_a7x0::op_is_dg2_arch);
 
@@ -205,6 +224,8 @@ TORCH_LIBRARY(_a7x0_C, m) {
 }
 
 TORCH_LIBRARY_IMPL(_a7x0_C, Meta, m) {
+  m.impl("xmx_w8a8", &vllm_a7x0::meta_xmx_w8a8);
+  m.impl("xmx_w8a8_dynamic", &vllm_a7x0::meta_xmx_w8a8_dynamic);
   m.impl("esimd_gemv_w4a16", &vllm_a7x0::op_meta_esimd_gemv_w4a16);
   m.impl("esimd_gemv_fp16", &vllm_a7x0::op_meta_esimd_gemv_fp16);
   m.impl("esimd_fused_add_rmsnorm", &vllm_a7x0::op_meta_esimd_fused_add_rmsnorm);

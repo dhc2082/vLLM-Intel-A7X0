@@ -133,6 +133,17 @@ def select_rmsnorm_backend(
     return "native_rmsnorm"
 
 
+def _esimd_fused_add_rms_norm(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor | None, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    torch.ops._a7x0_C.esimd_fused_add_rmsnorm(x, residual, weight, float(eps))
+    return x, residual
+
+
+def _esimd_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
+    return torch.ops._a7x0_C.esimd_rmsnorm(x, weight, torch.empty_like(x), float(eps))
+
+
 def a7x0_fused_add_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
@@ -162,13 +173,7 @@ def a7x0_fused_add_rms_norm(
         )
         == "a7x0_esimd_rmsnorm"
     ):
-        torch.ops._a7x0_C.esimd_fused_add_rmsnorm(
-            hidden_states,
-            residual,
-            weight,
-            float(eps),
-        )
-        return hidden_states, residual
+        return _esimd_fused_add_rms_norm(hidden_states, residual, weight, eps)
 
     # Pure PyTorch FP32 fallback (matches vLLM native accumulation semantics)
     residual_out = residual + hidden_states
@@ -203,8 +208,7 @@ def a7x0_rms_norm(
         )
         == "a7x0_esimd_rmsnorm"
     ):
-        output = torch.empty_like(x)
-        return torch.ops._a7x0_C.esimd_rmsnorm(x, weight, output, float(eps))
+        return _esimd_rms_norm(x, weight, eps)
 
     x_fp32 = x.float()
     inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + float(eps))
@@ -890,9 +894,8 @@ def register_rmsnorm_oot_override() -> bool:
 
             hidden_size = int(x.shape[-1])
             num_tokens = int(x.numel()) // hidden_size if hidden_size > 0 else 0
-            has_var_override = (
-                getattr(self, "variance_size_override", None) is not None
-            )
+            if not 1 <= num_tokens <= 8 or getattr(self, "variance_size_override", None) is not None:
+                return super().forward_xpu(x, residual)
             w = (
                 self.weight.data
                 if (
@@ -918,15 +921,12 @@ def register_rmsnorm_oot_override() -> bool:
                     hidden_size,
                     is_fp16=is_fp16,
                     is_contiguous=is_contig,
-                    has_variance_override=has_var_override,
                 )
                 == "a7x0_esimd_rmsnorm"
             ):
                 if residual is not None:
-                    return a7x0_fused_add_rms_norm(
-                        x, residual, w, eps=self.variance_epsilon
-                    )
-                return a7x0_rms_norm(x, w, eps=self.variance_epsilon)
+                    return _esimd_fused_add_rms_norm(x, residual, w, self.variance_epsilon)
+                return _esimd_rms_norm(x, w, self.variance_epsilon)
 
             return super().forward_xpu(x, residual)
 
@@ -1180,6 +1180,10 @@ def register_all_a7x0_ops() -> None:
         import vllm_intel_a7x0._a7x0_C  # noqa: F401
 
         logger.info_once("Loaded native vllm_intel_a7x0._a7x0_C SYCL/ESIMD ops.")
+        if hasattr(torch.ops._a7x0_C, "xmx_w8a8"):
+            from .int8_linear import register_dg2_int8_kernel
+
+            register_dg2_int8_kernel()
     except ImportError:
         logger.debug(
             "Native _a7x0_C extension not built; running with Triton + oneDNN backends."

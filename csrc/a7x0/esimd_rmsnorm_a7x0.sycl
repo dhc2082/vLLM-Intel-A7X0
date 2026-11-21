@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native ESIMD Fused Add-RMSNorm & RMSNorm kernels for Intel Arc A7X0 (DG2/Xe-HPG).
-//
-// Constraints respected for ACM-G10 / DG2 (A770 32 Xe-cores, A750 28 Xe-cores):
-// - Pure 128-GRF safe chunk widths (VL=256/128/64/16 in fp16 -> <= 32 GRF fp32 accumulators)
-// - Uses 1D block_load / block_store (no SPV_INTEL_2d_block_io required)
-// - Pure FP32 reduction + rsqrt (no FP64 operations)
-// - Exact scalar tail support when hidden_size is not a power-of-2 multiple
+// ESIMD RMSNorm and in-place fused Add-RMSNorm for Arc A770 / A750.
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 
-#include <c10/xpu/XPUStream.h>
+#include <ATen/xpu/XPUContext.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <tuple>
 
 namespace vllm_a7x0 {
 
@@ -23,263 +23,166 @@ using fp16 = sycl::half;
 
 namespace {
 
-template <int VL, bool HAS_WEIGHT>
-struct EsimdFusedAddRmsNormKernel {
-    fp16* hidden_ptr;
-    fp16* residual_ptr;
-    const fp16* weight_ptr;
-    int64_t rows;
-    int64_t K;
-    float eps;
-
-    void operator()(sycl::nd_item<1> item) const SYCL_ESIMD_KERNEL {
-        const int64_t row = static_cast<int64_t>(item.get_group(0));
-        if (row >= rows) {
-            return;
-        }
-
-        const int64_t base = row * K;
-        const int64_t k_aligned = (K / VL) * VL;
-
-        // Pass 1: residual += hidden in-place and accumulate sum(residual^2) in FP32
-        float sum_sq = 0.0f;
-        for (int64_t k = 0; k < k_aligned; k += VL) {
-            esimd::simd<float, VL> h =
-                esimd::block_load<fp16, VL>(hidden_ptr + base + k);
-            esimd::simd<float, VL> r =
-                esimd::block_load<fp16, VL>(residual_ptr + base + k);
-            esimd::simd<float, VL> added = h + r;
-            esimd::block_store<fp16, VL>(
-                residual_ptr + base + k, esimd::simd<fp16, VL>(added));
-
-            esimd::simd<float, VL> sq = added * added;
-            sum_sq += esimd::reduce<float>(sq, std::plus<>());
-        }
-
-        for (int64_t k = k_aligned; k < K; ++k) {
-            const float h = static_cast<float>(hidden_ptr[base + k]);
-            const float r = static_cast<float>(residual_ptr[base + k]);
-            const float added = h + r;
-            residual_ptr[base + k] = static_cast<fp16>(added);
-            sum_sq += added * added;
-        }
-
-        const float mean_sq = sum_sq / static_cast<float>(K) + eps;
-        const float inv_rms = esimd::rsqrt(esimd::simd<float, 8>(mean_sq))[0];
-
-        // Pass 2: normalize and write to hidden_ptr
-        for (int64_t k = 0; k < k_aligned; k += VL) {
-            esimd::simd<float, VL> r =
-                esimd::block_load<fp16, VL>(residual_ptr + base + k);
-            esimd::simd<float, VL> normed = r * inv_rms;
-            if constexpr (HAS_WEIGHT) {
-                esimd::simd<float, VL> w =
-                    esimd::block_load<fp16, VL>(weight_ptr + k);
-                normed = normed * w;
-            }
-            esimd::block_store<fp16, VL>(
-                hidden_ptr + base + k, esimd::simd<fp16, VL>(normed));
-        }
-
-        for (int64_t k = k_aligned; k < K; ++k) {
-            const float r = static_cast<float>(residual_ptr[base + k]);
-            float normed = r * inv_rms;
-            if constexpr (HAS_WEIGHT) {
-                normed *= static_cast<float>(weight_ptr[k]);
-            }
-            hidden_ptr[base + k] = static_cast<fp16>(normed);
-        }
+// An explicit shape list overrides the A750 measurements; an empty list forces serial dispatch.
+bool use_parallel_rmsnorm(bool fused, int64_t rows, int64_t width, int64_t device_index) {
+    if (rows > 8 || width < 1024) {
+        return false;
     }
-};
+    using Shapes = std::set<std::tuple<bool, int64_t, int64_t>>;
+    static const auto shapes = []() -> std::optional<Shapes> {
+        const char* value = std::getenv("VLLM_A7X0_PARALLEL_RMSNORM_SHAPES");
+        if (value == nullptr) {
+            return std::nullopt;
+        }
+        Shapes selected;
+        std::istringstream entries(value);
+        for (std::string entry; std::getline(entries, entry, ',');) {
+            std::istringstream shape(entry);
+            std::string kind;
+            int64_t m, k;
+            char x;
+            const bool valid = std::getline(shape, kind, ':') && (kind == "rms" || kind == "fused") &&
+                               (shape >> m >> x >> k) && x == 'x' && shape.eof() &&
+                               m >= 1 && m <= 8 && k >= 1024 && k % 8 == 0;
+            TORCH_CHECK(valid, "Invalid VLLM_A7X0_PARALLEL_RMSNORM_SHAPES entry: ", entry);
+            selected.emplace(kind == "fused", m, k);
+        }
+        return selected;
+    }();
+    if (shapes) {
+        return shapes->find({fused, rows, width}) != shapes->end();
+    }
+    if (width != 2560) {
+        return false;
+    }
+    const auto device = static_cast<at::DeviceIndex>(device_index);
+    return at::xpu::getDeviceProperties(device)->device_id == 0x56a1;
+}
 
-template <int VL, bool HAS_WEIGHT>
+template <int VL, int WORKERS, bool FUSED, bool HAS_WEIGHT>
 struct EsimdRmsNormKernel {
-    const fp16* input_ptr;
-    const fp16* weight_ptr;
-    fp16* output_ptr;
-    int64_t rows;
-    int64_t K;
+    const fp16* input;
+    fp16* residual;
+    const fp16* weight;
+    fp16* output;
+    int64_t width;
     float eps;
 
     void operator()(sycl::nd_item<1> item) const SYCL_ESIMD_KERNEL {
-        const int64_t row = static_cast<int64_t>(item.get_group(0));
-        if (row >= rows) {
-            return;
+        if constexpr (WORKERS > 1) {
+            esimd::slm_init<WORKERS * sizeof(float)>();
         }
-
-        const int64_t base = row * K;
-        const int64_t k_aligned = (K / VL) * VL;
-
+        const int lane = static_cast<int>(item.get_local_id(0));
+        const int64_t row = static_cast<int64_t>(item.get_group(0)) * width;
+        const int64_t aligned = (width / VL) * VL;
         float sum_sq = 0.0f;
-        for (int64_t k = 0; k < k_aligned; k += VL) {
-            esimd::simd<float, VL> x =
-                esimd::block_load<fp16, VL>(input_ptr + base + k);
+        for (int64_t k = lane * VL; k < aligned; k += WORKERS * VL) {
+            esimd::simd<float, VL> x = esimd::block_load<fp16, VL>(input + row + k);
+            if constexpr (FUSED) {
+                esimd::simd<float, VL> r = esimd::block_load<fp16, VL>(residual + row + k);
+                x += r;
+                esimd::block_store<fp16, VL>(residual + row + k, esimd::simd<fp16, VL>(x));
+            }
             esimd::simd<float, VL> sq = x * x;
             sum_sq += esimd::reduce<float>(sq, std::plus<>());
         }
-
-        for (int64_t k = k_aligned; k < K; ++k) {
-            const float x = static_cast<float>(input_ptr[base + k]);
+        for (int64_t k = aligned + lane; k < width; k += WORKERS) {
+            float x = static_cast<float>(input[row + k]);
+            if constexpr (FUSED) {
+                x += static_cast<float>(residual[row + k]);
+                residual[row + k] = static_cast<fp16>(x);
+            }
             sum_sq += x * x;
         }
 
-        const float mean_sq = sum_sq / static_cast<float>(K) + eps;
+        if constexpr (WORKERS > 1) {
+            esimd::slm_scalar_store<float>(lane * sizeof(float), sum_sq);
+            esimd::barrier();
+            auto sums = esimd::slm_block_load<float, WORKERS>(0);
+            sum_sq = esimd::reduce<float>(sums, std::plus<>());
+        }
+        const float mean_sq = sum_sq / static_cast<float>(width) + eps;
         const float inv_rms = esimd::rsqrt(esimd::simd<float, 8>(mean_sq))[0];
 
-        for (int64_t k = 0; k < k_aligned; k += VL) {
-            esimd::simd<float, VL> x =
-                esimd::block_load<fp16, VL>(input_ptr + base + k);
-            esimd::simd<float, VL> normed = x * inv_rms;
+        // Fused normalization uses the FP16 value just stored in the residual,
+        // while the variance above uses the unrounded FP32 sum.
+        const fp16* values = FUSED ? residual : input;
+        for (int64_t k = lane * VL; k < aligned; k += WORKERS * VL) {
+            esimd::simd<float, VL> x = esimd::block_load<fp16, VL>(values + row + k);
+            x *= inv_rms;
             if constexpr (HAS_WEIGHT) {
-                esimd::simd<float, VL> w =
-                    esimd::block_load<fp16, VL>(weight_ptr + k);
-                normed = normed * w;
+                esimd::simd<float, VL> w = esimd::block_load<fp16, VL>(weight + k);
+                x *= w;
             }
-            esimd::block_store<fp16, VL>(
-                output_ptr + base + k, esimd::simd<fp16, VL>(normed));
+            esimd::block_store<fp16, VL>(output + row + k, esimd::simd<fp16, VL>(x));
         }
-
-        for (int64_t k = k_aligned; k < K; ++k) {
-            const float x = static_cast<float>(input_ptr[base + k]);
-            float normed = x * inv_rms;
+        for (int64_t k = aligned + lane; k < width; k += WORKERS) {
+            float x = static_cast<float>(values[row + k]) * inv_rms;
             if constexpr (HAS_WEIGHT) {
-                normed *= static_cast<float>(weight_ptr[k]);
+                x *= static_cast<float>(weight[k]);
             }
-            output_ptr[base + k] = static_cast<fp16>(normed);
+            output[row + k] = static_cast<fp16>(x);
         }
     }
 };
 
-template <int VL, bool HAS_WEIGHT>
-void submit_fused_add_rmsnorm(
-    sycl::queue& q,
-    fp16* hidden,
-    fp16* residual,
-    const fp16* weight,
-    int64_t rows,
-    int64_t hidden_size,
-    float eps) {
+template <int VL, int WORKERS, bool FUSED, bool HAS_WEIGHT>
+void submit_rmsnorm(sycl::queue& q, const fp16* input, fp16* residual, const fp16* weight,
+                    fp16* output, int64_t rows, int64_t width, float eps) {
     q.submit([&](sycl::handler& cgh) {
         cgh.parallel_for(
-            sycl::nd_range<1>({static_cast<size_t>(rows)}, {1}),
-            EsimdFusedAddRmsNormKernel<VL, HAS_WEIGHT>{
-                hidden, residual, weight, rows, hidden_size, eps});
+            sycl::nd_range<1>({static_cast<size_t>(rows) * WORKERS}, {WORKERS}),
+            EsimdRmsNormKernel<VL, WORKERS, FUSED, HAS_WEIGHT>{
+                input, residual, weight, output, width, eps});
     });
 }
 
-template <int VL, bool HAS_WEIGHT>
-void submit_rmsnorm(
-    sycl::queue& q,
-    const fp16* input,
-    const fp16* weight,
-    fp16* output,
-    int64_t rows,
-    int64_t hidden_size,
-    float eps) {
-    q.submit([&](sycl::handler& cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<1>({static_cast<size_t>(rows)}, {1}),
-            EsimdRmsNormKernel<VL, HAS_WEIGHT>{
-                input, weight, output, rows, hidden_size, eps});
-    });
-}
-
-template <bool HAS_WEIGHT>
-void dispatch_fused_add_rmsnorm_vl(
-    sycl::queue& q,
-    fp16* hidden,
-    fp16* residual,
-    const fp16* weight,
-    int64_t rows,
-    int64_t hidden_size,
-    float eps) {
-    // Cap fused add+norm at VL=64 to keep live h/r/added/sq vectors well below
-    // DG2's 128-GRF (4,096 B/thread) limit without scratch spilling.
-    if (hidden_size >= 64 && (hidden_size % 64 == 0)) {
-        submit_fused_add_rmsnorm<64, HAS_WEIGHT>(
-            q, hidden, residual, weight, rows, hidden_size, eps);
-    } else if (hidden_size >= 64) {
-        submit_fused_add_rmsnorm<64, HAS_WEIGHT>(
-            q, hidden, residual, weight, rows, hidden_size, eps);
+template <bool FUSED, bool HAS_WEIGHT>
+void dispatch_rmsnorm(sycl::queue& q, const fp16* input, fp16* residual, const fp16* weight,
+                      fp16* output, int64_t rows, int64_t width, float eps, bool parallel) {
+    if (parallel) {
+        submit_rmsnorm<64, 16, FUSED, HAS_WEIGHT>(q, input, residual, weight, output, rows, width, eps);
+    } else if (!FUSED && width % 128 == 0) {
+        submit_rmsnorm<128, 1, FUSED, HAS_WEIGHT>(q, input, residual, weight, output, rows, width, eps);
+    } else if (width >= 64) {
+        submit_rmsnorm<64, 1, FUSED, HAS_WEIGHT>(q, input, residual, weight, output, rows, width, eps);
     } else {
-        submit_fused_add_rmsnorm<16, HAS_WEIGHT>(
-            q, hidden, residual, weight, rows, hidden_size, eps);
+        submit_rmsnorm<16, 1, FUSED, HAS_WEIGHT>(q, input, residual, weight, output, rows, width, eps);
     }
 }
 
-template <bool HAS_WEIGHT>
-void dispatch_rmsnorm_vl(
-    sycl::queue& q,
-    const fp16* input,
-    const fp16* weight,
-    fp16* output,
-    int64_t rows,
-    int64_t hidden_size,
-    float eps) {
-    if (hidden_size >= 128 && (hidden_size % 128 == 0)) {
-        submit_rmsnorm<128, HAS_WEIGHT>(
-            q, input, weight, output, rows, hidden_size, eps);
-    } else if (hidden_size >= 64) {
-        submit_rmsnorm<64, HAS_WEIGHT>(
-            q, input, weight, output, rows, hidden_size, eps);
+template <bool FUSED>
+void launch_rmsnorm(const void* input_ptr, void* residual_ptr, const void* weight_ptr,
+                    void* output_ptr, int64_t rows, int64_t width, double eps,
+                    int64_t device_index) {
+    if (rows <= 0 || width <= 0) {
+        return;
+    }
+    auto& q = c10::xpu::getCurrentXPUStream(device_index).queue();
+    const auto* input = static_cast<const fp16*>(input_ptr);
+    auto* residual = static_cast<fp16*>(residual_ptr);
+    const auto* weight = static_cast<const fp16*>(weight_ptr);
+    auto* output = static_cast<fp16*>(output_ptr);
+    const bool parallel = use_parallel_rmsnorm(FUSED, rows, width, device_index);
+    if (weight) {
+        dispatch_rmsnorm<FUSED, true>(q, input, residual, weight, output, rows, width, eps, parallel);
     } else {
-        submit_rmsnorm<16, HAS_WEIGHT>(
-            q, input, weight, output, rows, hidden_size, eps);
+        dispatch_rmsnorm<FUSED, false>(q, input, residual, nullptr, output, rows, width, eps, parallel);
     }
 }
 
 }  // namespace
 
 void launch_esimd_fused_add_rmsnorm_fp16(
-    void* hidden_ptr,
-    void* residual_ptr,
-    const void* weight_ptr,
-    int64_t rows,
-    int64_t hidden_size,
-    double eps,
-    int64_t device_index) {
-    if (rows <= 0 || hidden_size <= 0) {
-        return;
-    }
-    auto& q = c10::xpu::getCurrentXPUStream(device_index).queue();
-    auto* hidden = reinterpret_cast<fp16*>(hidden_ptr);
-    auto* residual = reinterpret_cast<fp16*>(residual_ptr);
-    const auto* weight = reinterpret_cast<const fp16*>(weight_ptr);
-    const float eps_f = static_cast<float>(eps);
-
-    if (weight != nullptr) {
-        dispatch_fused_add_rmsnorm_vl<true>(
-            q, hidden, residual, weight, rows, hidden_size, eps_f);
-    } else {
-        dispatch_fused_add_rmsnorm_vl<false>(
-            q, hidden, residual, nullptr, rows, hidden_size, eps_f);
-    }
+    void* hidden, void* residual, const void* weight, int64_t rows, int64_t width,
+    double eps, int64_t device_index) {
+    launch_rmsnorm<true>(hidden, residual, weight, hidden, rows, width, eps, device_index);
 }
 
 void launch_esimd_rmsnorm_fp16(
-    const void* input_ptr,
-    const void* weight_ptr,
-    void* output_ptr,
-    int64_t rows,
-    int64_t hidden_size,
-    double eps,
-    int64_t device_index) {
-    if (rows <= 0 || hidden_size <= 0) {
-        return;
-    }
-    auto& q = c10::xpu::getCurrentXPUStream(device_index).queue();
-    const auto* input = reinterpret_cast<const fp16*>(input_ptr);
-    const auto* weight = reinterpret_cast<const fp16*>(weight_ptr);
-    auto* output = reinterpret_cast<fp16*>(output_ptr);
-    const float eps_f = static_cast<float>(eps);
-
-    if (weight != nullptr) {
-        dispatch_rmsnorm_vl<true>(
-            q, input, weight, output, rows, hidden_size, eps_f);
-    } else {
-        dispatch_rmsnorm_vl<false>(
-            q, input, nullptr, output, rows, hidden_size, eps_f);
-    }
+    const void* input, const void* weight, void* output, int64_t rows, int64_t width,
+    double eps, int64_t device_index) {
+    launch_rmsnorm<false>(input, nullptr, weight, output, rows, width, eps, device_index);
 }
 
 }  // namespace vllm_a7x0

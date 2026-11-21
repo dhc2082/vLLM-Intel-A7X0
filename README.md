@@ -93,6 +93,74 @@ python3 -B benchmarks/bench_a7x0_serving.py --profile mixed-pp2 --dry-run
 python3 -B benchmarks/bench_a7x0_kernels.py
 ```
 
+### 4.4 在线推理对照基准
+
+基准比较本项目的 A7X0 实现与同版本的上游 vLLM Intel XPU 发行版。首次基准使用 vLLM `0.34.0+xpu` 和官方 `vllm-xpu-kernels 0.1.17` 作为对照。两端在同一台主机、同一张独显上依次运行，同一时段只启动一个推理引擎。[上游 Intel XPU 安装文档](https://docs.vllm.ai/en/v0.34.0/getting_started/installation/gpu/)
+
+**固定模型与配置**
+
+- 4-bit 基准的两端以只读方式挂载同一份 Google 官方 [`gemma-4-E4B-it-qat-w4a16-ct`](https://huggingface.co/google/gemma-4-E4B-it-qat-w4a16-ct) 权重。测试锁定 revision `6cd26aaa2357fb2bad8c51699a7558a4d1a965bb`，保留 QAT W4A16 Compressed Tensors 格式、官方 tokenizer 和聊天模板。`model.safetensors` SHA-256 为 `19d89d2a4b3e401a3eae75ec08ab112810421a036c91d8c8226b686be7fe0c5d`。
+- 8-bit 基准使用由 Google 官方 [`gemma-4-E4B-it-qat-q4_0-unquantized`](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-unquantized) revision `476025a01dbf99361c062bbeca3d6a76bb4c4566` 本地转换的静态 FP8 W8A16。把 W4A16 版中对应的同一组线性层换为 E4M3FN 权重，按输出通道使用对称 FP32 缩放因子 `max(abs(weight)) / 448`。保留官方未量化张量、tokenizer 和聊天模板。两端共用同一份转换产物，记录源文件及转换产物的 SHA-256。
+- 两端统一使用单卡、文本模式、FP16 运行精度、`TRITON_ATTN`、eager 模式、768 MiB KV 缓存（`kv_cache_memory_bytes=805306368`）、32,768 tokens 上下文（`max_model_len=32768`）、`max_num_seqs=10`、`max_num_batched_tokens=1024` 和 `--generation-config vllm`。关闭前缀缓存、投机解码和 XPU 融合采样器。固定 PyTorch、Triton、驱动和设备可见性，并记录两端的版本与启动参数。
+- 如果 A750 需要将官方 BF16 的逐层嵌入表放在系统内存，两端须应用同一兼容改动并在结果中注明。原版的启动失败、超时或生成错误应单独记录。兼容条件不同、权重不同或有失败样本时，不计算加速倍率。
+- 如果上游默认 Triton 注意力在 A750 上超出 64 KiB 共享内存上限，可补测上游兼容组。Gemma 4 的 FP16、256/512 维注意力头统一使用 `TILE_SIZE=16`、`num_warps=2`、`num_stages=1`，与本项目的 DG2 配置一致。结果须独立标注「上游 XPU + DG2 兼容」，并保留官方默认配置的失败记录。
+
+**固定请求**
+
+通过 `/v1/chat/completions` 发送同一条请求。两端使用相同的 `model` 名称。32K 是配置的上下文窗口，输入长度以模板化后的实际 token 数为准。以下参数要求每条成功请求生成 64 个输出 tokens，并关闭思考模式。
+
+```json
+{
+  "model": "gemma-4-E4B-it",
+  "messages": [{"role": "user", "content": "Explain how a refrigerator moves heat from a cold compartment into a warmer room. Start with a one-sentence summary, then describe the compressor, condenser, expansion valve, and evaporator in that order. Write in plain English."}],
+  "temperature": 0,
+  "top_p": 1,
+  "seed": 42,
+  "max_tokens": 64,
+  "ignore_eos": true,
+  "chat_template_kwargs": {"enable_thinking": false},
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}
+```
+
+**执行与统计**
+
+1. 从同一客户端依次测试并发 **1** 和 **10**。每种并发先按同样的负载预热一轮，再测三轮。并发 1 每轮发送一条请求。并发 10 每轮同时发出十条相同请求，等待本轮全部结束后再开始下一轮。
+2. **TTFT** 是从客户端发起请求到收到首个非空内容增量的时间。跳过角色、空增量和用量消息，报告全部有效请求的 p50 与 p95，单位为毫秒。
+3. **每条请求的生成 TPS** 用 `(该请求的输出 tokens − 1) / (该请求的末次非空内容时间 − 首次非空内容时间)`。并发 1 报告三条请求的中位数。并发 10 按轮和请求编号逐条报告 TTFT、生成 TPS 和实际输出 tokens，并报告全部有效请求的生成 TPS 中位数及最小值。
+4. 每条请求独立设置 `max_tokens=64`，从该请求的流式用量消息读取 `completion_tokens` 和 `prompt_tokens`。并发 10 的每轮表格应有十条记录，失败或超时的请求也单独记录。校验每条成功请求实际输出 64 tokens。
+
+### 4.5 在 A750 上用 llama.cpp 运行 Gemma 4 E4B INT8
+
+单用户流式生成可使用 [llama.cpp b12359 的 Linux Vulkan 构建](https://github.com/ggml-org/llama.cpp/releases/tag/b12359)和[配套 Q8_0 权重](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/tree/8903cb408c7df39cde2ed15fac397e6d7be92951)。启动脚本选择 Arc 独显，将逐层词嵌入表放在系统内存，使用 32K 上下文和一个请求槽。第二个 GGUF 参数启用 MTP，每次最多提议 3 个 token，由主模型验证。
+
+```bash
+LLAMA_SERVER=/path/to/llama-server scripts/serve_gemma_q8_llamacpp.sh \
+  /models/gemma-4-E4B-it-Q8_0.gguf /models/mtp-gemma-4-E4B-it-Q8_0.gguf
+# 服务默认监听 127.0.0.1:8000，在另一终端测量单请求生成速度
+python3 -B benchmarks/bench_a7x0_gemma.py --concurrency 1
+```
+
+### 4.6 在 Colab A100 上生成 Gemma 4 E4B 的 vLLM W8A8 权重
+
+在已登录的 Colab CLI 中运行以下命令。转换器会下载固定版本的 Google BF16 检查点，在 A100 上将文本线性层按输出通道对称量化为 INT8，保留原始嵌入和归一化张量，并输出两个分片的 SHA-256。
+
+```bash
+colab run --gpu A100 --keep --timeout 7200 -s gemma-w8a8 \
+  scripts/quantize_gemma_e4b_w8a8.py --from-hub --device cuda --output /content/gemma-w8a8
+colab download -s gemma-w8a8 /content/gemma-w8a8/SHA256SUMS ./SHA256SUMS
+```
+
+取回分片、核对校验和后，用 `colab stop -s gemma-w8a8` 释放会话。用含原生扩展的 vLLM 加载该检查点时，DG2 会选择 `DG2Int8LinearKernel`，逐 token 动态量化激活，在 XMX 上执行带符号 INT8 乘加并用 INT32 累加。
+
+本次 A750 部署将第一分片保存在内置盘，第二分片的压缩副本保存在工作机。A750 重启后，在工作机运行以下命令恢复内存盘中的第二分片，再启动服务。
+
+```bash
+scripts/restore_gemma_w8a8_shared.sh /path/to/gemma-4-E4B-it-W8A8 root@A750
+ssh root@A750 systemctl start vllm-gemma-w8a8
+```
+
 ---
 
 ## 5. 量化支持矩阵、环境变量与典型部署
@@ -101,6 +169,7 @@ python3 -B benchmarks/bench_a7x0_kernels.py
 
 | 类别 | 状态 | 说明 |
 |---|---|---|
+| `compressed-tensors` 对称 INT8 W8A8 | **支持** | 权重按输出通道缩放，激活按 token 缩放。原生 XMX 路径要求 K 是 32 的倍数、N 是 8 的倍数，且 K ≤ 131071 |
 | `FP16` / `W4A16` (`awq`, `gptq`, `moe_wna16`, `compressed-tensors` WNA16, `inc` INT4) | **支持** | Decode `M<=4` 优先走 ESIMD GEMV，Prefill 走 oneDNN W4A16/FP16 与 128-GRF Triton MoE |
 | 静态 per-tensor / per-channel `FP8 W8A16`（如部分 `fp_quant`/oneDNN 检查点路径禁用后仅保留 `XPUW8A16FP8LinearKernel`） | **部分支持** | 通过 oneDNN `fp8_gemm_w8a16.h` 反量化执行，非硬件 FP8 XMX |
 | `mxfp4` / `mxfp8` / W8A8 FP8 / Block-FP8 / FP8 MoE / INC W4A8 | **Fail-Fast 拒绝** | `verify_quantization` 与 `_validate_a7x0_kv_and_quant` 抛出明确 `ValueError` |
@@ -113,6 +182,7 @@ python3 -B benchmarks/bench_a7x0_kernels.py
 | `VLLM_A7X0_FORCE_ENABLE` | `0` | 设为 `1` 时强制启用 `ArcA7X0Platform`（默认仅在检测到 A750/A770/DG2 时激活） |
 | `VLLM_A7X0_ENABLE_ESIMD_GEMV` | `1` | 解码小 Batch (`M<=4`) 时将 FP16/W4A16 线性层路由至 ESIMD GEMV，预填充保留 oneDNN |
 | `VLLM_A7X0_ESIMD_RMSNORM` | `1` | 解码小 Batch (`M<=8`) 时将 FP16 RMSNorm/Add-RMSNorm 路由至 ESIMD 内核 |
+| `VLLM_A7X0_PARALLEL_RMSNORM_SHAPES` | 未设置 | A750 在 `1≤M≤8, K=2560` 时使用行内并行归约。可在启动前用逗号分隔的形状覆盖默认选择，例如 `rms:1x2560,fused:4x3584`。空字符串强制串行归约。 |
 | `VLLM_A7X0_ESIMD_ACT_ROPE` | `1` | 解码小 Batch (`M<=8`) 时将 FP16 SwiGLU (`silu_and_mul`) 与 NeoX/GPT-J RoPE 路由至 ESIMD 内核 |
 | `VLLM_A7X0_ESIMD_CUSTOM_OPS` | `0` | 设为 `1` 后向 `compilation_config.custom_ops` 追加 `+rms_norm` 与 `+silu_and_mul` |
 | `VLLM_A7X0_USE_CUSTOM_ATTN` | `0` | 设为 `1` 后可实验性将纯 FP16 解码 Attention 路由至 `_a7x0_C.paged_attn_decode` |
