@@ -1,7 +1,9 @@
 # vLLM-Intel-A7X0
 
 面向 **Intel® Arc™ A7X0 系列独立显卡（Arc A770 / Arc A750，Alchemist `ACM-G10` / `DG2` / `Xe-HPG` 架构）** 的 vLLM 推理加速器 Monorepo。
+### 丑话说在前面 这个项目是gemini和蛆pt一起做的 目前是一个纯实验性项目，没有充分测试，且我根本没有去找有没有更棒的开源方案 纯乐子项目
 
+### 纯乐子项目 给自己闲的没事儿找点事做
 ---
 
 ## 1. 硬件支持矩阵（Arc A770 vs Arc A750）
