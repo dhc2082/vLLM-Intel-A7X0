@@ -1,0 +1,123 @@
+name: Build oneDNN 3.13.2 for Arc A750
+
+on:
+  push:
+    branches: ['build/onednn-a750-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/build_onednn_313_sycl.sh
+            /patches/oneDNN-3.13.2/
+            /benchmarks/bench_a7x0_onednn.cpp
+
+      - name: Extract verified Intel oneAPI 2026.2 and oneTBB 2023.2 packages
+        run: |
+          cd "$RUNNER_TEMP"
+          # SHA-256 values from Intel's signed oneAPI package indexes.
+          while read -r digest package; do
+            curl --fail --location --retry 4 --proto '=https' --silent --show-error \
+              "https://apt.repos.intel.com/oneapi/pool/main/$package" -o "$package"
+            printf '%s  %s\n' "$digest" "$package" | sha256sum --check -
+            dpkg-deb --extract "$package" toolchain
+          done <<'PACKAGES'
+          fb4f0b9d380000d7cd62c44751f7326c10458ee28868a3fcb7bddc1919fbff61  intel-oneapi-dpcpp-cpp-2026.2-2026.2.0-863_amd64.deb
+          4dd258b182f137080f95bb9aef0df32c3569d0ce405f409cffef5a6d2ad9f495  intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2-2026.2.0-863_amd64.deb
+          fdb13eb410afec2214b20bc8b9296ec4e9e61c41d5aeda268de40e9b37354b87  intel-oneapi-compiler-shared-runtime-2026.2-2026.2.0-863_amd64.deb
+          1b687b71bb33048ef40886b0c3b10224460d3c35e0226e6358ef283d2ecb1601  intel-oneapi-openmp-2026.2-2026.2.0-863_amd64.deb
+          cbc2f1282f03ae7b991698ce33035b496af085b1fee5e9a95d0a40720f838a79  intel-oneapi-compiler-shared-common-2026.2-2026.2.0-863_all.deb
+          6d8b93fd075bb0956862d0a52620c8b08bb32179aac85225a3078399c94a41ca  intel-oneapi-compiler-shared-2026.2-2026.2.0-863_amd64.deb
+          316a28082f9f3f5553c8810db7084fffd704f7ec39b8208c601b434cddef1767  intel-oneapi-compiler-dpcpp-cpp-common-2026.2-2026.2.0-863_all.deb
+          777cacd1837fda085c5e7bfe0f850c468f897f4db322f35cbb3b9a74b7657e74  intel-oneapi-tbb-devel-2023.2-2023.2.0-492_amd64.deb
+          c7f46ffe15bfe2312804c0fff1c99cba0ddbaf9d19cbfaf07d83ee131904c33d  intel-oneapi-tbb-2023.2-2023.2.0-492_amd64.deb
+          a3f8d9740c12af67582a8c8af4eb96e11ab7847bc00d1d50472b9c64fc3a5164  intel-oneapi-openmp-common-2026.2-2026.2.0-863_all.deb
+          30c0d5d41814098882ce0e8ce5173d6f32bf159b6593aebf76db2f05b65b25a2  intel-oneapi-umf-1.2-1.2.0-116_amd64.deb
+          f1da87cea082d27843658905e18e8946ae6a89f8130d0b676358e12ca85c84e6  intel-oneapi-common-licensing-2026.2-2026.2.0-35_all.deb
+          c5daf94c0a1147e472fad8ce301008d9336179f1565ac94de9f2ea94268c19b5  intel-oneapi-tcm-1.6-1.6.0-178_amd64.deb
+          PACKAGES
+
+      - name: Build the optimized SYCL library and link the A750 benchmark
+        id: compile
+        env:
+          ONEDNN_BUILD_PROFILE: a750
+          BUILD_REFERENCE: '0'
+          CMAKE_BUILD_PARALLEL_LEVEL: '4'
+        run: |
+          oneapi="$RUNNER_TEMP/toolchain/opt/intel/oneapi"
+          source "$oneapi/compiler/2026.2/env/vars.sh"
+          source "$oneapi/tbb/2023.2/env/vars.sh"
+          export LD_LIBRARY_PATH="$oneapi/umf/1.2/lib:$oneapi/tcm/1.6/lib:$LD_LIBRARY_PATH"
+          icpx --version | grep -F 'Compiler 2026.2.0'
+          out="$RUNNER_TEMP/onednn"
+          bash scripts/build_onednn_313_sycl.sh "$out"
+          icpx -std=c++17 -O2 -fsycl -I"$out/optimized/include" benchmarks/bench_a7x0_onednn.cpp \
+            -L"$out/optimized/lib" -ldnnl -o "$out/a750-check"
+          echo "libs=$out/optimized/lib:$LD_LIBRARY_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Check the installed ABI without a GPU
+        env:
+          LC_ALL: C
+          LD_LIBRARY_PATH: ${{ steps.compile.outputs.libs }}
+        run: |
+          cd "$RUNNER_TEMP/onednn/optimized"
+          lib=lib/libdnnl.so.3.13
+          readelf -d "$lib" > dynamic.txt
+          grep -F 'Library soname: [libdnnl.so.3]' dynamic.txt
+          grep -F 'Shared library: [libsycl.so.9]' dynamic.txt
+          if grep -E 'RPATH|RUNPATH' dynamic.txt; then exit 1; fi
+          ldd -r "$lib" ../a750-check > linkage.txt 2>&1
+          if grep -E 'not found|undefined symbol' linkage.txt; then exit 1; fi
+          grep -F "libdnnl.so.3 => $PWD/lib/libdnnl.so.3 " linkage.txt
+          python3 - "$lib" <<'PY'
+          import ctypes
+          import sys
+
+          lib = ctypes.CDLL(sys.argv[1])
+          lib.dnnl_version.restype = ctypes.POINTER(ctypes.c_int)
+          version = lib.dnnl_version()[:3]
+          if version != [3, 13, 2]:
+              sys.exit(f"Unexpected oneDNN version: {version}")
+          for symbol in ("dnnl_matmul_primitive_desc_create", "dnnl_primitive_execute",
+                         "dnnl_graph_compiled_partition_execute_v2", "dnnl_sycl_interop_engine_create",
+                         "dnnl_sycl_interop_stream_create"):
+              getattr(lib, symbol)
+          PY
+
+      - name: Package only the shared library, symlinks and notices
+        run: |
+          cd "$RUNNER_TEMP/onednn/optimized"
+          cp share/doc/dnnl/{LICENSE,THIRD-PARTY-PROGRAMS} .
+          printf 'oneDNN 3.13.2 modified for Intel Arc A750 by patches/oneDNN-3.13.2 at %s.\n' "$GITHUB_SHA" > NOTICE
+          sha256sum lib/libdnnl.so.3.13 LICENSE THIRD-PARTY-PROGRAMS NOTICE > SHA256SUMS
+          archive="$RUNNER_TEMP/onednn-3.13.2-a750.tar.gz"
+          tar --owner=0 --group=0 --numeric-owner -czf "$archive" \
+            lib/libdnnl.so{,.3,.3.13} LICENSE THIRD-PARTY-PROGRAMS NOTICE SHA256SUMS
+          mkdir "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          tar -xzf "$archive"
+          test "$(readlink lib/libdnnl.so)" = libdnnl.so.3
+          test "$(readlink lib/libdnnl.so.3)" = libdnnl.so.3.13
+          sha256sum --check SHA256SUMS
+          sha256sum "$archive"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/onednn-3.13.2-a750.tar.gz
+          if-no-files-found: error
+          archive: false
+          retention-days: 3

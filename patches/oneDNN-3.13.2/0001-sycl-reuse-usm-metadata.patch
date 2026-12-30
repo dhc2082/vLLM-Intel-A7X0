@@ -1,0 +1,119 @@
+diff --git a/src/common/primitive_cache.cpp b/src/common/primitive_cache.cpp
+--- a/src/common/primitive_cache.cpp
++++ b/src/common/primitive_cache.cpp
+@@ -50,6 +50,15 @@
+
+     result_t get_or_create(const key_t &key, create_func_t create,
+             void *create_context, bool force_create) {
++        // A repeated SYCL GPU matmul normally hits the cache. Avoid allocating
++        // a promise and shared state until a miss. get() waits for in-flight
++        // creation outside the read lock and propagates its failure status.
++        if (!force_create && key.primitive_kind_ == primitive_kind::matmul
++                && key.engine_id_.kind() == engine_kind::gpu
++                && key.engine_id_.runtime_kind() == runtime_kind::sycl) {
++            auto hit = cache_.get(key);
++            if (hit.value || hit.status != status::success) return hit;
++        }
+         return cache_.get_or_create(key, create, create_context, force_create);
+     }
+
+diff --git a/src/xpu/sycl/capi/capi_memory.cpp b/src/xpu/sycl/capi/capi_memory.cpp
+--- a/src/xpu/sycl/capi/capi_memory.cpp
++++ b/src/xpu/sycl/capi/capi_memory.cpp
+@@ -41,6 +41,12 @@
+     bool ok = !utils::any_null(memory, md, engine, handles) && nhandles > 0
+             && engine->runtime_kind() == runtime_kind::sycl;
+     if (!ok) return status::invalid_arguments;
++
++    // The C++ memory constructor passes even a single USM handle through v2.
++    // Avoid materializing the flags and handles vectors for that case.
++    if (nhandles == 1 && memory_kind == memory_kind::usm)
++        return dnnl_sycl_interop_memory_create(
++                memory, md, engine, memory_kind, handles[0]);
+
+     const auto mdw = memory_desc_wrapper(md);
+     if (mdw.format_any() || mdw.has_runtime_dims_or_strides()
+@@ -108,7 +114,6 @@
+             || mdw.is_host_scalar_desc())
+         return status::invalid_arguments;
+
+-    size_t size = mdw.size();
+     unsigned flags = (handle == DNNL_MEMORY_ALLOCATE)
+             ? memory_flags_t::alloc
+             : memory_flags_t::use_runtime_ptr;
+@@ -127,6 +132,14 @@
+             if (ptr_type == ::sycl::usm::alloc::unknown
+                     && !engine->mayiuse_system_memory_allocators())
+                 return status::invalid_arguments;
++
++            // No allocation is requested. Keep the type just validated in this
++            // context instead of querying the runtime again in set_data_handle.
++            mem_storage.reset(
++                    new usm_memory_storage_t(engine, handle, ptr_type));
++            if (!mem_storage) return status::out_of_memory;
++            return safe_ptr_assign(*memory,
++                    new memory_t(engine, md, std::move(mem_storage)));
+         }
+
+         mem_storage.reset(new usm_memory_storage_t(engine));
+@@ -134,7 +147,7 @@
+         mem_storage.reset(new buffer_memory_storage_t(engine));
+     if (!mem_storage) return status::out_of_memory;
+
+-    CHECK(mem_storage->init(flags, size, handle_ptr));
++    CHECK(mem_storage->init(flags, mdw.size(), handle_ptr));
+
+     return safe_ptr_assign(
+             *memory, new memory_t(engine, md, std::move(mem_storage)));
+diff --git a/src/xpu/sycl/engine_impl.hpp b/src/xpu/sycl/engine_impl.hpp
+--- a/src/xpu/sycl/engine_impl.hpp
++++ b/src/xpu/sycl/engine_impl.hpp
+@@ -39,7 +39,9 @@
+         : impl::engine_impl_t(kind, runtime_kind::sycl, index)
+         , device_(device)
+         , context_(context)
+-        , backend_(backend_t::unknown) {}
++        , backend_(backend_t::unknown)
++        , engine_id_(new engine_id_impl_t(
++                  device, context, kind, runtime_kind::sycl, index)) {}
+
+     ~engine_impl_t() override = default;
+
+@@ -75,10 +77,7 @@
+
+     backend_t backend() const { return backend_; }
+
+-    engine_id_t engine_id() const override {
+-        return engine_id_t(new xpu::sycl::engine_id_impl_t(
+-                device(), context(), kind(), runtime_kind(), index()));
+-    }
++    engine_id_t engine_id() const override { return engine_id_; }
+
+     status_t create_stream_impl(
+             impl::stream_impl_t **stream_impl, unsigned flags) const override {
+@@ -110,6 +109,9 @@
+     ::sycl::context context_;
+
+     backend_t backend_;
++    // The device and context are fixed for this engine's lifetime. Cache keys
++    // take a shared reference and keep their original resource comparisons.
++    const engine_id_t engine_id_;
+ };
+
+ #define DECLARE_COMMON_SYCL_ENGINE_FUNCTIONS() \
+diff --git a/src/xpu/sycl/usm_memory_storage.hpp b/src/xpu/sycl/usm_memory_storage.hpp
+--- a/src/xpu/sycl/usm_memory_storage.hpp
++++ b/src/xpu/sycl/usm_memory_storage.hpp
+@@ -39,6 +39,12 @@
+
+     usm_memory_storage_t(engine_t *engine, ::sycl::usm::alloc usm_kind)
+         : memory_storage_base_t(engine), usm_kind_(usm_kind) {}
++
++    usm_memory_storage_t(engine_t *engine, void *handle, ::sycl::usm::alloc kind)
++        : memory_storage_base_t(engine)
++        , usm_ptr_(handle, [](void *) {})
++        , usm_kind_(kind) {}
++
+     ~usm_memory_storage_t() override = default;
+
+     uint8_t *usm_ptr() const { return static_cast<uint8_t *>(usm_ptr_.get()); }

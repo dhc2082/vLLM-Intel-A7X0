@@ -1,0 +1,14 @@
+diff --git a/src/gpu/intel/matmul/gemm.cpp b/src/gpu/intel/matmul/gemm.cpp
+--- a/src/gpu/intel/matmul/gemm.cpp
++++ b/src/gpu/intel/matmul/gemm.cpp
+@@ -71,7 +71,9 @@
+     args.dropout_prob = &CTX_IN_STORAGE(DNNL_ARG_ATTR_DROPOUT_PROBABILITY);
+     args.dropout_mask = &CTX_OUT_STORAGE(DNNL_ARG_ATTR_DROPOUT_MASK);
+     args.sround_seed = &CTX_IN_STORAGE(DNNL_ARG_ATTR_ROUNDING_SEED);
+-    args.exec_args = ctx.args();
++    // Only user post-ops consume the extra argument map. The outer context
++    // owns the named argument storages throughout the nested submission.
++    if (pd()->attr()->post_ops_.len() != 0) args.exec_args = ctx.args();
+     gemm::desc_t desc;
+     CHECK(create_gemm_desc(&desc, src_d.md_, weights_d.md_, dst_d.md_,
+             bia_d.md_, pd()->desc()->accum_data_type));
